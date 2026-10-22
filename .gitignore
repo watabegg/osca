@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+/bin/
+/wrappers/
+/doc-packet.md
+/doc-findings.json
+.env
+.env.*
