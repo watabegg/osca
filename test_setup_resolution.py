@@ -274,7 +274,7 @@ class SetupTests(unittest.TestCase):
         (self.home / ".config/go").mkdir(parents=True)
         (self.home / ".config/go/env").write_text(
             f"GOCACHE={self.base / 'old-go'}\nGOTMPDIR={self.base / 'old-tmp'}\n"
-            "KEEP_GO=keep\n",
+            "KEEP_GO=keep\nGOPROXY=https://proxy.golang.org",
             encoding="utf-8",
         )
         (self.home / ".config/environment.d").mkdir(parents=True)
@@ -384,6 +384,10 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("GOTMPDIR=", go_env)
         self.assertIn("KEEP_GO=keep", go_env)
         self.assertIn(f"GOMODCACHE={self.base / 'gomod'}", go_env)
+        self.assertEqual(
+            go_env.splitlines()[-2:],
+            ["GOPROXY=https://proxy.golang.org", f"GOMODCACHE={self.base / 'gomod'}"],
+        )
         environmentd = (self.home / ".config/environment.d/60-build-cache.conf").read_text(
             encoding="utf-8"
         )
@@ -401,6 +405,57 @@ class SetupTests(unittest.TestCase):
         self.assertNotIn("KEEP_CLAUDE", managed)
         self.assertNotIn("HOME", managed)
         self.assertNotIn("CODEX_HOME", managed)
+
+    def test_removed_tool_wrapper_returns_to_real_path_and_preserves_unrelated_entries(self) -> None:
+        self.bin_dir.mkdir()
+        unrelated_executable = make_executable(
+            self.bin_dir / "unrelated-command", "#!/bin/sh\nexit 0\n"
+        )
+        unrelated_contents = unrelated_executable.read_bytes()
+        unrelated_link = self.bin_dir / "unrelated-link"
+        unrelated_link.symlink_to(self.pnpm)
+        pnpm_wrapper = self.bin_dir / "pnpm"
+
+        with mock.patch.object(
+            install.tool_resolution, "resolve_tool", return_value=str(self.pnpm)
+        ), mock.patch.object(install, "_run_systemctl"):
+            install.install(
+                config_path=self.config_path,
+                home_dir=self.home,
+                runtime_dir=self.runtime,
+                environ={"PATH": str(self.real_tools)},
+            )
+            self.assertTrue(pnpm_wrapper.is_symlink())
+            self.assertEqual(pnpm_wrapper.resolve(), (self.runtime / "launcher.py").resolve())
+
+            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            data["tools"] = {}
+            self.config_path.write_text(json.dumps(data), encoding="utf-8")
+            install.install(
+                config_path=self.config_path,
+                home_dir=self.home,
+                runtime_dir=self.runtime,
+                environ={"PATH": str(self.real_tools)},
+            )
+            self.assertFalse(pnpm_wrapper.is_symlink())
+            self.assertEqual(
+                shutil.which("pnpm", path=os.pathsep.join((str(self.bin_dir), str(self.real_tools)))),
+                str(self.pnpm),
+            )
+            self.assertEqual(unrelated_executable.read_bytes(), unrelated_contents)
+            self.assertTrue(unrelated_link.is_symlink())
+            self.assertEqual(unrelated_link.resolve(), self.pnpm.resolve())
+
+            install.install(
+                config_path=self.config_path,
+                home_dir=self.home,
+                runtime_dir=self.runtime,
+                environ={"PATH": str(self.real_tools)},
+            )
+
+        self.assertFalse(pnpm_wrapper.is_symlink())
+        self.assertEqual(unrelated_executable.read_bytes(), unrelated_contents)
+        self.assertTrue(unrelated_link.is_symlink())
 
     def test_resolution_failure_happens_before_install_writes(self) -> None:
         with mock.patch.object(

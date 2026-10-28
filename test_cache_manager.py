@@ -43,6 +43,11 @@ def age_tree(path: Path, when: float) -> None:
 
 class CacheFixture(unittest.TestCase):
     def setUp(self) -> None:
+        # Host builds cannot use these disposable caches. Keep their process
+        # names from nondeterministically suppressing fixture cleanup.
+        busy_probe = mock.patch.object(manager, "_busy_processes", return_value=[])
+        busy_probe.start()
+        self.addCleanup(busy_probe.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="build-cache-test-")
         self.base = Path(self.temp.name)
         self.root = self.base / "cache-root"

@@ -9,12 +9,12 @@ reused process group.
 Descendants that deliberately leave the group (for example, a daemon calling
 ``setsid()``) cannot be discovered or stopped by process-group supervision.
 Such daemons need their own lifecycle protocol.  The build-cache sccache daemon
-is managed separately by ``manager.stop_sccache``.
+is managed separately by ``manager._native_clean``.
 
 On Linux, ``/proc`` is used to distinguish live group members from the zombie
-leader kept as a PID reservation.  If ``/proc`` is unavailable, the runner can
-send SIGKILL but cannot verify group emptiness as precisely; it waits briefly
-after that signal because POSIX group probes can continue to see the zombie.
+leader kept as a PID reservation. If group state cannot be verified, the
+runner retains the lease and keeps waiting after SIGKILL instead of assuming
+that unreadable processes have exited.
 """
 
 from __future__ import annotations
@@ -94,19 +94,19 @@ except Exception:
     os._exit(0)
 
 def proc_stat(pid):
-    try:
-        with open('/proc/%d/stat' % pid, 'r', encoding='ascii') as stream:
-            line = stream.read()
-        close = line.rfind(')')
-        fields = line[close + 2:].split()
-        if close < 0 or len(fields) < 20:
-            return None
-        return fields[0], int(fields[2]), int(fields[19])
-    except (OSError, ValueError, IndexError):
-        return None
+    with open('/proc/%d/stat' % pid, 'rb') as stream:
+        raw = stream.read()
+    close = raw.rfind(b')')
+    fields = raw[close + 2:].split()
+    if close < 0 or len(fields) < 20:
+        raise ValueError('malformed /proc stat')
+    return fields[0], int(fields[2]), int(fields[19])
 
-leader = proc_stat(pgid)
-if leader is not None and (leader[1] != pgid or leader[2] != expected_start):
+try:
+    leader = proc_stat(pgid)
+except (OSError, ValueError, IndexError):
+    leader = None
+if leader is None or leader[1] != pgid or leader[2] != expected_start:
     os.write(ack_fd, b'E')
     os._exit(0)
 try:
@@ -133,7 +133,27 @@ def original_group_gone():
     # A new group can reuse the numeric PGID only after the old group is gone.
     # If its leader PID now has a different start time, do not wait on that
     # unrelated group.
-    leader = proc_stat(pgid)
+    try:
+        leader = proc_stat(pgid)
+    except FileNotFoundError:
+        leader = None
+    except (OSError, ValueError, IndexError):
+        try:
+            if os.getpgid(pgid) == pgid:
+                return False
+            leader = None
+        except ProcessLookupError:
+            leader = None
+        except PermissionError:
+            try:
+                if os.stat('/proc/%d' % pgid).st_uid != os.getuid():
+                    leader = None
+                else:
+                    return False
+            except FileNotFoundError:
+                leader = None
+            except OSError:
+                return False
     if leader is not None and leader[1] == pgid and leader[2] != expected_start:
         return True
     try:
@@ -147,10 +167,39 @@ def original_group_gone():
         except PermissionError:
             return False
         return False
-    for pid in pids:
-        state = proc_stat(int(pid))
-        if state is not None and state[1] == pgid and state[0] not in ('Z', 'X'):
+    unknown = False
+    for pid_text in pids:
+        pid = int(pid_text)
+        try:
+            state = proc_stat(pid)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, IndexError):
+            try:
+                member_pgid = os.getpgid(pid)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                try:
+                    if os.stat('/proc/%d' % pid).st_uid != os.getuid():
+                        continue
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    # A hidden process from another user cannot share this
+                    # session's process group.
+                    continue
+                except OSError:
+                    pass
+                unknown = True
+                continue
+            if member_pgid == pgid:
+                return False
+            continue
+        if state[1] == pgid and state[0] not in (b'Z', b'X'):
             return False
+    if unknown:
+        return False
     return True
 
 while not original_group_gone():
@@ -192,13 +241,21 @@ def _waitid_child_event(pid: int) -> tuple[str, int] | None:
 
 def _proc_start_time(pid: int) -> int:
     """Return Linux /proc starttime for a process, used to identify its PGID."""
-    with open(f"/proc/{pid}/stat", "r", encoding="ascii") as stat_file:
-        stat_line = stat_file.read()
-    closing = stat_line.rfind(")")
-    fields = stat_line[closing + 2:].split()
-    if closing < 0 or len(fields) < 20 or int(fields[2]) != pid:
+    _state, member_pgid, start_time = _read_proc_stat(pid)
+    if member_pgid != pid:
         raise OSError(errno.ESRCH, "cannot identify child process group", str(pid))
-    return int(fields[19])
+    return start_time
+
+
+def _read_proc_stat(pid: int) -> tuple[bytes, int, int]:
+    """Parse only numeric/state fields from /proc bytes; comm may be arbitrary."""
+    with open(f"/proc/{pid}/stat", "rb") as stat_file:
+        stat_line = stat_file.read()
+    closing = stat_line.rfind(b")")
+    fields = stat_line[closing + 2:].split()
+    if closing < 0 or len(fields) < 20:
+        raise ValueError(f"malformed /proc/{pid}/stat")
+    return fields[0], int(fields[2]), int(fields[19])
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -345,37 +402,45 @@ def _group_has_live_members(pgid: int) -> bool | None:
             proc_entries = [entry.name for entry in entries if entry.name.isdigit()]
     except OSError:
         return None
+    if not proc_entries:
+        return None
 
-    inspected = False
+    unknown = False
     for pid_text in proc_entries:
+        pid = int(pid_text)
         try:
-            with open(f"/proc/{pid_text}/stat", "r", encoding="ascii") as stat_file:
-                stat_line = stat_file.read()
-            # comm is parenthesized and may itself contain spaces or ')'.
-            closing = stat_line.rfind(")")
-            fields = stat_line[closing + 2:].split()
-            if closing < 0 or len(fields) < 3:
-                continue
-            inspected = True
-            state = fields[0]
-            member_pgid = int(fields[2])
-        except (OSError, ValueError, IndexError):
+            state, member_pgid, _start_time = _read_proc_stat(pid)
+        except FileNotFoundError:
             # A process can disappear between readdir and open.
             continue
-        if member_pgid == pgid and state not in ("Z", "X"):
+        except (OSError, ValueError, IndexError):
+            # Resolve access/parse errors through the kernel when possible.
+            # Do not treat an unreadable same-group process as gone.
+            try:
+                member_pgid = os.getpgid(pid)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                try:
+                    if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                        continue
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    # A hidden process from another user cannot share this
+                    # session's process group.
+                    continue
+                except OSError:
+                    pass
+                unknown = True
+                continue
+            if member_pgid == pgid:
+                return True
+            continue
+        if member_pgid == pgid and state not in (b"Z", b"X"):
             return True
 
-    # An empty /proc is valid in some containers.  A nonempty table where all
-    # files vanished during inspection is inconclusive, so use killpg below.
-    if inspected or not proc_entries:
-        return False
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return None
+    return None if unknown else False
 
 
 def _signal_group(pgid: int, signum: int) -> None:
@@ -469,9 +534,8 @@ def _stop_group(
 
     _signal_group(pgid, signal.SIGKILL)
     # SIGKILL cannot be caught.  Keep checking with sleeps (not a busy loop)
-    # until the group has no live members.  Unknown /proc states are treated
-    # as stopped after a final repeated KILL, since killpg itself may continue
-    # to report the unreaped leader zombie on non-Linux POSIX systems.
+    # until the group has no live members. Unknown /proc states retain the
+    # lease: a successful signal alone does not prove that workers have exited.
     while True:
         live = _group_has_live_members(pgid)
         if live is False:
@@ -479,20 +543,19 @@ def _stop_group(
         if live is None:
             _signal_group(pgid, signal.SIGKILL)
             time.sleep(_POLL_INTERVAL)
-            return
+            continue
         _signal_group(pgid, signal.SIGKILL)
         _drain(selector, outputs, _POLL_INTERVAL)
 
 
-def _terminal_to_child() -> tuple[int, int] | None:
-    """Return stdin and its foreground pgrp when this process owns the TTY."""
+def _terminal_to_child() -> tuple[int, int, bool] | None:
+    """Return TTY identity, this job's pgrp, and initial foreground ownership."""
     try:
         if not os.isatty(0):
             return None
         foreground = os.tcgetpgrp(0)
-        if foreground != os.getpgrp():
-            return None
-        return 0, foreground
+        job_pgrp = os.getpgrp()
+        return 0, job_pgrp, foreground == job_pgrp
     except (OSError, AttributeError):
         return None
 
@@ -558,7 +621,12 @@ def run(
         nonlocal tty_changed, old_sigttou
         if tty is None or pgid is None:
             return
-        tty_fd, _old_foreground = tty
+        tty_fd, job_pgrp, _initially_foreground = tty
+        try:
+            if os.tcgetpgrp(tty_fd) != job_pgrp:
+                return
+        except OSError:
+            return
         try:
             os.tcsetpgrp(tty_fd, pgid)
         except OSError:
@@ -577,16 +645,16 @@ def run(
         nonlocal tty_changed
         if tty is None or pgid is None or not tty_changed:
             return
-        tty_fd, old_foreground = tty
+        tty_fd, job_pgrp, _initially_foreground = tty
         try:
-            os.tcsetpgrp(tty_fd, old_foreground)
+            os.tcsetpgrp(tty_fd, job_pgrp)
         except OSError:
             return
         tty_changed = False
         previous_tstp = signal.signal(signal.SIGTSTP, signal.SIG_DFL)
         try:
             # The shell sees its original foreground job stop and can prompt.
-            os.killpg(old_foreground, signal.SIGTSTP)
+            os.killpg(job_pgrp, signal.SIGTSTP)
         finally:
             # Execution resumes here after the shell's `fg` sends SIGCONT.
             signal.signal(signal.SIGTSTP, previous_tstp)
@@ -594,7 +662,7 @@ def run(
             foreground = os.tcgetpgrp(tty_fd)
         except OSError:
             return
-        if foreground == old_foreground:
+        if foreground == job_pgrp:
             give_terminal_to_child()
         else:
             # `bg` resumes the wrapper without granting it the terminal. Let
@@ -633,7 +701,8 @@ def run(
             child = subprocess.Popen(args, **popen_kwargs)
         pgid = child.pid
 
-        give_terminal_to_child()
+        if tty is not None and tty[2]:
+            give_terminal_to_child()
 
         if capture_output:
             assert child.stdout is not None and child.stderr is not None
@@ -683,12 +752,12 @@ def run(
                 break
 
             if child_stopped and tty is not None and not tty_changed:
-                tty_fd, old_foreground = tty
+                tty_fd, job_pgrp, _initially_foreground = tty
                 try:
                     foreground = os.tcgetpgrp(tty_fd)
                 except OSError:
                     foreground = -1
-                if foreground == old_foreground:
+                if foreground == job_pgrp:
                     give_terminal_to_child()
                     if tty_changed:
                         child_stopped = False
@@ -795,13 +864,13 @@ def run(
                     except OSError:
                         pass
         if tty_changed and tty is not None:
-            tty_fd, old_foreground = tty
+            tty_fd, job_pgrp, _initially_foreground = tty
             try:
                 # This parent is now a background process group; POSIX requires
                 # SIGTTOU to be ignored while restoring terminal ownership.
                 restore_sigttou = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
                 try:
-                    os.tcsetpgrp(tty_fd, old_foreground)
+                    os.tcsetpgrp(tty_fd, job_pgrp)
                 finally:
                     signal.signal(signal.SIGTTOU, restore_sigttou)
             except (OSError, ValueError):

@@ -139,6 +139,87 @@ class ProcessRunnerTests(unittest.TestCase):
         time.sleep(0.55)
         self.assertFalse(marker.exists())
 
+    def test_group_scan_handles_non_ascii_and_invalid_utf8_comm(self) -> None:
+        names = ("ビルド", b"\xff\xfeinvalid")
+        for index, comm in enumerate(names):
+            with self.subTest(comm=comm):
+                lock_path = self.base / f"comm-lock-{index}"
+                ready = self.base / f"comm-ready-{index}"
+                late = self.base / f"comm-late-{index}"
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                fd_state = [fd]
+                worker_pid: list[int] = []
+                worker_start: list[str] = []
+
+                def cleanup_worker(
+                    pid_holder: list[int] = worker_pid,
+                    start_holder: list[str] = worker_start,
+                ) -> None:
+                    if not pid_holder:
+                        return
+                    pid = pid_holder[0]
+                    try:
+                        with open(f"/proc/{pid}/stat", "rb") as stat_file:
+                            fields = stat_file.read().split(b")", 1)[1].split()
+                        if (fields[0] not in (b"Z", b"X")
+                                and str(int(fields[19])) == start_holder[0]):
+                            os.kill(pid, signal.SIGKILL)
+                    except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+                        pass
+
+                self.addCleanup(cleanup_worker)
+                self.addCleanup(lambda state=fd_state: os.close(state[0]) if state[0] >= 0 else None)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                comm_bytes = comm.encode("utf-8") if isinstance(comm, str) else comm
+                worker = (
+                    "import ctypes,os,pathlib,time; "
+                    f"ctypes.CDLL(None).prctl(15,{comm_bytes!r},0,0,0); "
+                    "stat=pathlib.Path('/proc/self/stat').read_bytes(); "
+                    "fields=stat[stat.rfind(b')')+2:].split(); "
+                    f"pathlib.Path({str(ready)!r}).write_text(f'{{os.getpid()}} {{int(fields[19])}}'); "
+                    "time.sleep(1.2); "
+                    f"pathlib.Path({str(late)!r}).write_text('late')"
+                )
+                leader = (
+                    "import pathlib,subprocess,sys,time; "
+                    f"subprocess.Popen([sys.executable,'-B','-c',{worker!r}]); "
+                    f"ready=pathlib.Path({str(ready)!r}); deadline=time.monotonic()+3\n"
+                    "while not ready.exists() and time.monotonic()<deadline: time.sleep(0.01)\n"
+                    "if not ready.exists(): raise SystemExit(4)\n"
+                )
+                result = process_runner.run(
+                    [sys.executable, "-B", "-c", leader], pass_fds=(fd,), timeout=5,
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertTrue(ready.exists())
+                pid_text, start_text = ready.read_text(encoding="ascii").split()
+                worker_pid.append(int(pid_text))
+                worker_start.append(start_text)
+
+                deadline = time.monotonic() + 2
+                state = None
+                while time.monotonic() < deadline:
+                    try:
+                        with open(f"/proc/{worker_pid[0]}/stat", "rb") as stat_file:
+                            fields = stat_file.read().split(b")", 1)[1].split()
+                        state = fields[0]
+                    except FileNotFoundError:
+                        state = None
+                        break
+                    if state in (b"Z", b"X"):
+                        break
+                    time.sleep(0.01)
+                self.assertIn(state, (None, b"Z", b"X"), f"worker remained in state {state!r}")
+
+                os.close(fd)
+                fd_state[0] = -1
+                observer = os.open(lock_path, os.O_RDWR)
+                try:
+                    fcntl.flock(observer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(observer)
+                self.assertFalse(late.exists())
+
     def test_parent_sigterm_is_forwarded_and_return_code_is_signal(self) -> None:
         ready = self.base / "ready"
         late = self.base / "late-mutation"
@@ -232,9 +313,9 @@ class ProcessRunnerTests(unittest.TestCase):
         pgrp_path = self.base / "pty-child-pgrp"
         command = (
             "import os,pathlib,sys; "
-            f"stat=pathlib.Path('/proc/self/stat').read_text(); "
-            f"fields=stat[stat.rfind(')')+2:].split(); "
-            f"pathlib.Path({str(pgrp_path)!r}).write_text(f'{{os.getpid()}} {{fields[19]}}'); "
+            "stat=pathlib.Path('/proc/self/stat').read_bytes(); "
+            "fields=stat[stat.rfind(b')')+2:].split(); "
+            f"pathlib.Path({str(pgrp_path)!r}).write_text(f'{{os.getpid()}} {{int(fields[19])}}'); "
             f"pathlib.Path({str(result_path)!r}).write_text('started'); "
             "print('READY',flush=True); value=sys.stdin.readline().strip(); "
             "print('GOT:'+value,flush=True)"
@@ -269,11 +350,11 @@ class ProcessRunnerTests(unittest.TestCase):
                     try:
                         pgrp_text = pgrp_path.read_text(encoding="ascii").split()
                         pgrp, expected_start = int(pgrp_text[0]), pgrp_text[1]
-                        with open(f"/proc/{pgrp}/stat", "r", encoding="ascii") as stat_file:
+                        with open(f"/proc/{pgrp}/stat", "rb") as stat_file:
                             stat = stat_file.read()
-                        fields = stat[stat.rfind(")") + 2:].split()
-                        if (fields[0] not in ("Z", "X") and int(fields[2]) == pgrp
-                                and fields[19] == expected_start):
+                        fields = stat[stat.rfind(b")") + 2:].split()
+                        if (fields[0] not in (b"Z", b"X") and int(fields[2]) == pgrp
+                                and str(int(fields[19])) == expected_start):
                             # The command uses process_group=0, so this group
                             # cannot include the main unittest process.
                             os.killpg(pgrp, signal.SIGKILL)
@@ -318,9 +399,9 @@ class ProcessRunnerTests(unittest.TestCase):
         done = self.base / "job-done"
         child_code = (
             "import os,pathlib,signal,sys\n"
-            "stat=pathlib.Path('/proc/self/stat').read_text()\n"
-            "fields=stat[stat.rfind(')')+2:].split()\n"
-            f"pathlib.Path({str(child_pgrp)!r}).write_text(f'{{os.getpgrp()}} {{fields[19]}}')\n"
+            "stat=pathlib.Path('/proc/self/stat').read_bytes()\n"
+            "fields=stat[stat.rfind(b')')+2:].split()\n"
+            f"pathlib.Path({str(child_pgrp)!r}).write_text(f'{{os.getpgrp()}} {{int(fields[19])}}')\n"
             "count=0\n"
             "def continued(_sig,_frame):\n"
             "    global count\n"
@@ -335,8 +416,8 @@ class ProcessRunnerTests(unittest.TestCase):
         helper = self._helper(
             "interactive-helper.py",
             "import os,pathlib,sys\n"
-            f"stat=pathlib.Path('/proc/self/stat').read_text(); fields=stat[stat.rfind(')')+2:].split()\n"
-            f"pathlib.Path({str(wrapper_pgrp)!r}).write_text(f'{{os.getpgrp()}} {{fields[19]}}')\n"
+            f"stat=pathlib.Path('/proc/self/stat').read_bytes(); fields=stat[stat.rfind(b')')+2:].split()\n"
+            f"pathlib.Path({str(wrapper_pgrp)!r}).write_text(f'{{os.getpgrp()}} {{int(fields[19])}}')\n"
             f"sys.path.insert(0, {str(HERE)!r})\n"
             "import process_runner\n"
             f"result=process_runner.run([sys.executable,'-c',{child_code!r}])\n"
@@ -355,11 +436,11 @@ class ProcessRunnerTests(unittest.TestCase):
             try:
                 pid_text, start_time = path.read_text(encoding="ascii").split()
                 pgid = int(pid_text)
-                with open(f"/proc/{pgid}/stat", "r", encoding="ascii") as stat_file:
+                with open(f"/proc/{pgid}/stat", "rb") as stat_file:
                     stat = stat_file.read()
-                fields = stat[stat.rfind(")") + 2:].split()
-                if (pgid != os.getpgrp() and fields[0] not in ("Z", "X")
-                        and int(fields[2]) == pgid and fields[19] == start_time):
+                fields = stat[stat.rfind(b")") + 2:].split()
+                if (pgid != os.getpgrp() and fields[0] not in (b"Z", b"X")
+                        and int(fields[2]) == pgid and str(int(fields[19])) == start_time):
                     os.killpg(pgid, signal.SIGKILL)
             except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
                 pass
@@ -439,22 +520,135 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertTrue(status_holder, "interactive shell did not exit")
         self.assertEqual(os.waitstatus_to_exitcode(status_holder[0]), 0)
 
+    @unittest.skipUnless(Path("/bin/bash").is_file(), "interactive bash is required")
+    def test_background_started_job_can_fg_and_read_input(self) -> None:
+        wrapper_pgrp = self.base / "background-wrapper-pgrp"
+        child_pgrp = self.base / "background-child-pgrp"
+        done = self.base / "background-job-done"
+        child_code = (
+            "import os,pathlib,sys\n"
+            "stat=pathlib.Path('/proc/self/stat').read_bytes()\n"
+            "fields=stat[stat.rfind(b')')+2:].split()\n"
+            f"pathlib.Path({str(child_pgrp)!r}).write_text(f'{{os.getpgrp()}} {{int(fields[19])}}')\n"
+            "print('BACKGROUND_READY',flush=True)\n"
+            "line=sys.stdin.readline().strip()\n"
+            "print('BACKGROUND_GOT:'+line,flush=True)\n"
+        )
+        helper = self._helper(
+            "background-helper.py",
+            "import os,pathlib,sys\n"
+            "stat=pathlib.Path('/proc/self/stat').read_bytes(); fields=stat[stat.rfind(b')')+2:].split()\n"
+            f"pathlib.Path({str(wrapper_pgrp)!r}).write_text(f'{{os.getpgrp()}} {{int(fields[19])}}')\n"
+            f"sys.path.insert(0, {str(HERE)!r})\n"
+            "import process_runner\n"
+            f"result=process_runner.run([sys.executable,'-B','-c',{child_code!r}],timeout=4)\n"
+            f"pathlib.Path({str(done)!r}).write_text(str(result.returncode))\n",
+        )
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            child_env = os.environ.copy()
+            child_env.update({
+                "PS1": "BACKGROUND_PROMPT> ", "TERM": "dumb", "BASH_ENV": "/dev/null",
+                "PROMPT_COMMAND": "",
+            })
+            os.execvpe("/bin/bash", ["bash", "--noprofile", "--norc", "-i"], child_env)
+        self.assertGreater(pid, 0)
+        status_holder: list[int] = []
+        buffer = bytearray()
+
+        def kill_group_from_stamp(path: Path) -> None:
+            try:
+                pid_text, start_time = path.read_text(encoding="ascii").split()
+                pgid = int(pid_text)
+                with open(f"/proc/{pgid}/stat", "rb") as stat_file:
+                    fields = stat_file.read().split(b")", 1)[1].split()
+                if (pgid != os.getpgrp() and fields[0] not in (b"Z", b"X")
+                        and int(fields[2]) == pgid and str(int(fields[19])) == start_time):
+                    os.killpg(pgid, signal.SIGKILL)
+            except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
+                pass
+
+        def cleanup() -> None:
+            if not status_holder:
+                kill_group_from_stamp(child_pgrp)
+                kill_group_from_stamp(wrapper_pgrp)
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    try:
+                        waited, status = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        break
+                    if waited:
+                        status_holder.append(status)
+                        break
+                    time.sleep(0.01)
+                if not status_holder:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        _waited, status = os.waitpid(pid, 0)
+                        status_holder.append(status)
+                    except ChildProcessError:
+                        pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+
+        self.addCleanup(cleanup)
+        self._pty_until(master_fd, buffer, b"BACKGROUND_PROMPT> ")
+        start = len(buffer)
+        command = f"{shlex.quote(sys.executable)} -B {shlex.quote(str(helper))} &\n"
+        os.write(master_fd, command.encode())
+        self._pty_until(master_fd, buffer, b"BACKGROUND_READY", after=start)
+        start = len(buffer)
+        os.write(master_fd, b"fg\nhello\n")
+        self._pty_until(master_fd, buffer, b"BACKGROUND_GOT:hello", after=start, timeout=5)
+        self._pty_until(master_fd, buffer, b"BACKGROUND_PROMPT> ", after=start)
+        self.assertEqual(done.read_text(encoding="ascii"), "0")
+
+        os.write(master_fd, b"exit\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited:
+                status_holder.append(status)
+                break
+            time.sleep(0.01)
+        self.assertTrue(status_holder, "interactive shell did not exit")
+        self.assertEqual(os.waitstatus_to_exitcode(status_holder[0]), 0)
+
     def test_passed_lock_fd_keeps_lease_after_supervisor_sigkill(self) -> None:
         lock_path = self.base / "family.lock"
         lock_path.touch()
         ready = self.base / "sigkill-ready"
         late = self.base / "sigkill-late-write"
         child_pid_path = self.base / "sigkill-child-pid"
+        worker_ready = self.base / "sigkill-worker-ready"
+        comm = "ビルド".encode("utf-8")
         grandchild = (
-            f"import pathlib,time; time.sleep(1.35); "
+            "import ctypes,os,pathlib,time; "
+            f"ctypes.CDLL(None).prctl(15,{comm!r},0,0,0); "
+            "stat=pathlib.Path('/proc/self/stat').read_bytes(); "
+            "fields=stat[stat.rfind(b')')+2:].split(); "
+            f"pathlib.Path({str(worker_ready)!r}).write_text(f'{{os.getpid()}} {{int(fields[19])}}'); "
+            "time.sleep(1.35); "
             f"pathlib.Path({str(late)!r}).write_text('late')"
         )
         child = (
             "import os,pathlib,subprocess,sys,time; "
             f"grandchild=subprocess.Popen([sys.executable,'-c',{grandchild!r}]); "
-            "stat=pathlib.Path(f'/proc/{grandchild.pid}/stat').read_text(); "
-            "fields=stat[stat.rfind(')')+2:].split(); "
-            f"pathlib.Path({str(child_pid_path)!r}).write_text(f'{{grandchild.pid}} {{fields[19]}}'); "
+            f"worker_ready=pathlib.Path({str(worker_ready)!r}); "
+            "deadline=time.monotonic()+3\n"
+            "while not worker_ready.exists() and time.monotonic()<deadline: time.sleep(0.01)\n"
+            "if not worker_ready.exists(): raise SystemExit(4)\n"
+            f"pathlib.Path({str(child_pid_path)!r}).write_text(worker_ready.read_text()); "
             f"pathlib.Path({str(ready)!r}).write_text('ready'); time.sleep(0.35)"
         )
         helper = self._helper(
@@ -476,11 +670,11 @@ class ProcessRunnerTests(unittest.TestCase):
             if child_pid <= 0:
                 return
             try:
-                with open(f"/proc/{child_pid}/stat", "r", encoding="ascii") as stat_file:
+                with open(f"/proc/{child_pid}/stat", "rb") as stat_file:
                     stat = stat_file.read()
-                fields = stat[stat.rfind(")") + 2:].split()
-                if (fields and fields[0] not in ("Z", "X")
-                        and fields[19] == child_start_holder[0]):
+                fields = stat[stat.rfind(b")") + 2:].split()
+                if (fields and fields[0] not in (b"Z", b"X")
+                        and str(int(fields[19])) == child_start_holder[0]):
                     os.kill(child_pid, signal.SIGKILL)
             except (FileNotFoundError, ProcessLookupError, ValueError, IndexError):
                 pass

@@ -419,6 +419,7 @@ def _remove_or_replace_lines(text: str, values: dict[str, str], remove_keys: set
     keys = set(values) | set(remove_keys)
     output: list[str] = []
     written: set[str] = set()
+    newline = "\r\n" if "\r\n" in text else "\n"
     line_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
     for line in text.splitlines(keepends=True):
         match = line_re.match(line)
@@ -427,12 +428,40 @@ def _remove_or_replace_lines(text: str, values: dict[str, str], remove_keys: set
             output.append(line)
             continue
         if key in values and key not in written:
-            output.append(f"{key}={values[key]}\n")
+            output.append(f"{key}={values[key]}{newline}")
             written.add(key)
     for key, value in values.items():
         if key not in written:
-            output.append(f"{key}={value}\n")
+            if output and not output[-1].endswith(("\n", "\r")):
+                output.append(newline)
+            output.append(f"{key}={value}{newline}")
     return "".join(output).lstrip("\n")
+
+
+def _obsolete_launcher_wrappers(
+    bin_dir: Path,
+    *,
+    current_tool_names: set[str],
+    launcher_path: Path,
+) -> list[Path]:
+    """Find only direct symlinks owned by this launcher and no longer configured."""
+    if not bin_dir.exists():
+        return []
+    launcher = launcher_path.resolve()
+    try:
+        candidates = sorted(bin_dir.iterdir(), key=lambda path: path.name)
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect wrapper directory {bin_dir}: {exc}") from exc
+    owned: list[Path] = []
+    for path in candidates:
+        if path.name in current_tool_names or not path.is_symlink():
+            continue
+        try:
+            if path.resolve() == launcher:
+                owned.append(path)
+        except OSError as exc:
+            raise RuntimeError(f"cannot resolve wrapper {path}: {exc}") from exc
+    return owned
 
 
 def _filter_environmentd(text: str, owned_keys: set[str]) -> str:
@@ -741,6 +770,11 @@ def install(
     for name in required_runtime_files:
         if not (base / name).is_file():
             raise SystemExit(f"Missing {name}; not activating incomplete install")
+    obsolete_wrappers = _obsolete_launcher_wrappers(
+        config.bin_dir,
+        current_tool_names=set(config.tools),
+        launcher_path=launcher_path,
+    )
 
     config_dir = home / ".config/build-cache"
     shell_path = config_dir / SHELL_NAME
@@ -933,6 +967,10 @@ WantedBy=timers.target
             raise SystemExit(f"Refusing to replace existing launcher: {wrapper}")
         wrapper.parent.mkdir(parents=True, exist_ok=True)
         wrapper.symlink_to(launcher_path)
+
+    for wrapper in obsolete_wrappers:
+        if wrapper.is_symlink() and wrapper.resolve() == launcher_path.resolve():
+            wrapper.unlink()
 
     command = home / ".local/bin/build-cache"
     if not command.exists() and not command.is_symlink():
