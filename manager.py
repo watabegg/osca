@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import errno
 import fcntl
 import json
@@ -11,11 +12,11 @@ import math
 import os
 import re
 import stat
-import subprocess
 import sys
 import time
+import uuid
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -26,6 +27,7 @@ FAMILY_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 TOOL_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+NATIVE_TIMEOUT = 60.0
 
 
 class ConfigError(ValueError):
@@ -87,14 +89,22 @@ def _absolute_path(value: Any, key: str) -> Path:
     return Path(os.path.normpath(path))
 
 
-def load_config(path: Path | str = DEFAULT_CONFIG) -> Config:
+def load_config(path: Path | str = DEFAULT_CONFIG, *, data: dict[str, Any] | None = None) -> Config:
     path = Path(path)
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeError) as exc:
-        raise ConfigError(f"cannot read config {path}: {exc}") from exc
+    if data is None:
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError) as exc:
+            raise ConfigError(f"cannot read config {path}: {exc}") from exc
+    else:
+        raw = data
     if not isinstance(raw, dict):
         raise ConfigError("config must be a JSON object")
+    unknown = set(raw) - {"root", "state_dir", "bin_dir", "real_sccache", "real_uv",
+                          "retention_days", "max_bytes", "min_age_hours", "environment",
+                          "tools", "entries"}
+    if unknown:
+        raise ConfigError(f"unknown config keys: {', '.join(sorted(unknown))}")
 
     root = _absolute_path(raw.get("root"), "root")
     state_dir = _absolute_path(raw.get("state_dir"), "state_dir")
@@ -112,18 +122,21 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> Config:
 
     environment = raw.get("environment")
     if not isinstance(environment, dict) or any(
-        not isinstance(key, str) or not key or "=" in key or "\0" in key
+        not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
         or not isinstance(value, str) or "\0" in value
         for key, value in environment.items()
     ):
         raise ConfigError("environment must map variable names to string values")
+    if {"HOME", "CODEX_HOME", "BUILD_CACHE_LAUNCH_DEPTH"} & environment.keys():
+        raise ConfigError("environment cannot override HOME, CODEX_HOME or launcher depth")
 
     tools = raw.get("tools")
     if not isinstance(tools, dict):
         raise ConfigError("tools must map invoked command names to families")
     for command, family in tools.items():
         if (not isinstance(command, str) or not TOOL_NAME.fullmatch(command) or command in (".", "..")
-                or not isinstance(family, str) or not FAMILY_NAME.fullmatch(family)):
+                or not isinstance(family, str) or not FAMILY_NAME.fullmatch(family)
+                or family in (".", "..")):
             raise ConfigError("tools must contain simple command names and family names")
 
     raw_entries = raw.get("entries")
@@ -134,6 +147,9 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> Config:
     for item in raw_entries:
         if not isinstance(item, dict):
             raise ConfigError("each entry must be an object")
+        unknown = set(item) - {"name", "relative", "family", "kind", "stop_sccache", "depth"}
+        if unknown:
+            raise ConfigError(f"unknown entry keys: {', '.join(sorted(unknown))}")
         name, relative = item.get("name"), item.get("relative")
         family, kind = item.get("family"), item.get("kind")
         if not isinstance(name, str) or not TOOL_NAME.fullmatch(name) or name in (".", "..") or name in names:
@@ -143,7 +159,8 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> Config:
         posix = PurePosixPath(relative)
         if posix.is_absolute() or any(part in ("", ".", "..") for part in relative.split("/")):
             raise ConfigError(f"entry {name}: relative path must stay below root")
-        if not isinstance(family, str) or not FAMILY_NAME.fullmatch(family):
+        if (not isinstance(family, str) or not FAMILY_NAME.fullmatch(family)
+                or family in (".", "..")):
             raise ConfigError(f"entry {name}: invalid family")
         if kind not in ("go", "children", "tree", "uv"):
             raise ConfigError(f"entry {name}: kind must be go, children, tree, or uv")
@@ -167,6 +184,28 @@ def load_config(path: Path | str = DEFAULT_CONFIG) -> Config:
             common = min(len(left.parts), len(right.parts))
             if left.parts[:common] == right.parts[:common]:
                 raise ConfigError(f"entries {left.name} and {right.name} overlap")
+
+    # A typo must not turn the cleaner into a home/configuration remover.
+    # Dedicated roots outside ~/.cache remain supported (including test roots).
+    resolved_root = root.resolve()
+    home = Path.home().resolve()
+    broad_roots = {Path(p) for p in ("/", "/home", "/root", "/tmp", "/var", "/var/tmp",
+                                     "/usr", "/etc", "/opt", "/run", "/mnt", "/media")}
+    if resolved_root in broad_roots or resolved_root == home or resolved_root in home.parents:
+        raise ConfigError("root must be a dedicated cache directory, not a system/home directory")
+    protected = {"state_dir": state_dir, "bin_dir": bin_dir, "config": path.absolute(),
+                 "real_uv": real_uv, "real_sccache": real_sccache,
+                 "implementation": Path(__file__).resolve().parent}
+    for key, protected_path in protected.items():
+        if protected_path.resolve().is_relative_to(resolved_root):
+            raise ConfigError(f"{key} must be outside the cache root")
+    for entry in entries:
+        target = (root / entry.relative).resolve()
+        if not target.is_relative_to(resolved_root) or target == resolved_root:
+            raise ConfigError(f"entry {entry.name}: resolved path must stay below root")
+        for key, protected_path in protected.items():
+            if protected_path.resolve().is_relative_to(target):
+                raise ConfigError(f"entry {entry.name} overlaps {key}")
 
     return Config(
         path=path, root=root, state_dir=state_dir, bin_dir=bin_dir,
@@ -233,10 +272,8 @@ def _marker_time(config: Config, entry: Entry) -> float | None:
         st = marker.lstat()
     except FileNotFoundError:
         return None
-    except OSError:
-        return None
     if not stat.S_ISREG(st.st_mode):
-        return None
+        raise OSError(errno.EINVAL, "last-use marker is not a regular file", str(marker))
     return st.st_mtime
 
 
@@ -370,7 +407,8 @@ def _find_units(config: Config, root_fd: int) -> tuple[list[Unit], list[dict[str
                         except OSError as exc:
                             errors.append(f"{entry.name}/{child.name}: {exc}")
                             continue
-                        if not stat.S_ISDIR(st.st_mode) or _is_env_name(child.name):
+                        if (not stat.S_ISDIR(st.st_mode) or _is_env_name(child.name)
+                                or child.name.startswith(".build-cache-clean-")):
                             continue
                         parts = prefix + (child.name,)
                         if remaining > 1:
@@ -505,10 +543,14 @@ def _same_snapshot(old: Unit, current: Unit | None) -> bool:
 
 
 def _remove_at(parent_fd: int, name: str) -> None:
+    if _is_env_name(name):
+        raise OSError(errno.EPERM, "environment files are excluded from cleanup", name)
     st = stat_at(parent_fd, name)
     if stat.S_ISDIR(st.st_mode):
         child_fd = os.open(name, DIR_FLAGS, dir_fd=parent_fd)
         try:
+            if inode_key(os.fstat(child_fd)) != inode_key(st):
+                raise OSError(errno.ESTALE, "directory changed during removal", name)
             with os.scandir(child_fd) as scan:
                 names = sorted(item.name for item in scan)
             for child_name in names:
@@ -540,21 +582,34 @@ def _remove_unit(root_fd: int, unit: Unit) -> None:
         os.close(parent_fd)
 
 
-def _native_clean(config: Config, unit: Unit) -> None:
-    cache_path = config.root.joinpath(*unit.parts)
+def _native_clean(config: Config, unit: Unit, *, directory_fd: int | None = None,
+                  lock_fd: int | None = None) -> None:
+    from process_runner import run
+    from install import managed_environment_keys
+
     env = os.environ.copy()
+    for key in managed_environment_keys(config.state_dir) - config.environment.keys():
+        if key not in ("HOME", "CODEX_HOME", "BASH_ENV"):
+            env.pop(key, None)
     env.update(config.environment)
+    inherited = tuple(fd for fd in (directory_fd, lock_fd) if fd is not None)
     if unit.entry.kind == "uv":
+        if directory_fd is None:
+            raise RuntimeError("native uv cleanup requires a pinned cache directory")
+        cache_path = f"/proc/self/fd/{directory_fd}"
         command = [str(config.real_uv), "cache", "clean", "--cache-dir", str(cache_path)]
-        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, close_fds=True)
+        result = run(command, env=env, text=True, capture_output=True,
+                     pass_fds=inherited, timeout=NATIVE_TIMEOUT)
+        if result.returncode < 0:
+            raise CleanupCancelled(-result.returncode)
         if result.returncode:
             detail = (result.stderr or result.stdout).strip()
             raise RuntimeError(f"uv cache clean failed ({result.returncode}): {detail}")
     elif unit.entry.stop_sccache:
-        result = subprocess.run([str(config.real_sccache), "--stop-server"], env=env,
-                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                close_fds=True)
+        result = run([str(config.real_sccache), "--stop-server"], env=env,
+                     text=True, capture_output=True, pass_fds=inherited, timeout=NATIVE_TIMEOUT)
+        if result.returncode < 0:
+            raise CleanupCancelled(-result.returncode)
         if result.returncode:
             detail = f"{result.stdout}\n{result.stderr}".lower()
             not_running = ("not running" in detail or
@@ -562,6 +617,85 @@ def _native_clean(config: Config, unit: Unit) -> None:
             if not not_running:
                 message = (result.stderr or result.stdout).strip()
                 raise RuntimeError(f"sccache --stop-server failed ({result.returncode}): {message}")
+
+
+class CleanupCancelled(BaseException):
+    def __init__(self, signum: int):
+        self.signum = signum
+
+
+def _rename_noreplace(source_fd: int, source: str, target_fd: int, target: str) -> None:
+    """Atomically move a captured object without overwriting a concurrent writer."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = libc.renameat2  # Ubuntu/Linux is the supported runtime.
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(source_fd, os.fsencode(source), target_fd, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), target)
+
+
+def _delete_captured_unit(root_fd: int, unit: Unit, config: Config, lock_fd: int) -> bool:
+    """Capture by rename, then validate identity before touching any contents.
+
+    Cleaners operate only inside a private staging directory through pinned fds.
+    The public cache path can be replaced without redirecting deletion. On a
+    failed validation/clean, restore without clobbering a newly created cache.
+    """
+    parent_fd = open_dir_chain(root_fd, unit.parts[:-1])
+    stage_name = ".build-cache-clean-" + uuid.uuid4().hex
+    stage_fd = -1
+    directory_fd = -1
+    captured = False
+    cleaned = False
+    source = unit.parts[-1]
+    try:
+        os.mkdir(stage_name, mode=0o700, dir_fd=parent_fd)
+        stage_fd = os.open(stage_name, DIR_FLAGS, dir_fd=parent_fd)
+        _rename_noreplace(parent_fd, source, stage_fd, "item")
+        captured = True
+        local = replace(unit, parts=("item",))
+        current = _unit_current(stage_fd, local, config)
+        if not _same_snapshot(unit, current):
+            return False
+        if unit.entry.kind != "go":
+            directory_fd = os.open("item", DIR_FLAGS, dir_fd=stage_fd)
+            if inode_key(os.fstat(directory_fd)) != unit.identity:
+                return False
+        # Stop sccache before deleting its captured tree; uv uses the pinned fd.
+        _native_clean(config, local, directory_fd=directory_fd, lock_fd=lock_fd)
+        if unit.entry.kind != "uv":
+            _remove_unit(stage_fd, local)
+        cleaned = True
+        return True
+    finally:
+        if directory_fd >= 0:
+            os.close(directory_fd)
+        try:
+            if captured:
+                try:
+                    stat_at(stage_fd, "item")
+                except FileNotFoundError:
+                    pass
+                else:
+                    try:
+                        _rename_noreplace(stage_fd, "item", parent_fd, source)
+                    except FileExistsError:
+                        if cleaned:
+                            # Only native-clean metadata or the emptied tree remains.
+                            _remove_at(stage_fd, "item")
+                        else:
+                            recovery = config.root.joinpath(*unit.parts[:-1], stage_name, "item")
+                            raise RuntimeError(f"cache path was replaced; preserved captured data at {recovery}")
+        finally:
+            if stage_fd >= 0:
+                os.close(stage_fd)
+            try:
+                os.rmdir(stage_name, dir_fd=parent_fd)
+            except (FileNotFoundError, OSError):
+                # Never recursively remove a failed capture/recovery directory.
+                pass
+            os.close(parent_fd)
 
 
 def _output(result: dict[str, Any], as_json: bool) -> None:
@@ -574,10 +708,18 @@ def _output(result: dict[str, Any], as_json: bool) -> None:
         for entry in result["entries"]:
             print(f"  {entry['name']:<24} {_human_bytes(entry['bytes']):>20}  ({entry['kind']}, {entry['family']})")
     if result.get("actions"):
-        print(f"  {len(result['actions'])} unit(s) planned/removed; "
-              f"{_human_bytes(result['removed_bytes'])} removed")
+        if mode == "dry-run":
+            print(f"  {len(result['actions'])} unit(s) planned; "
+                  f"{_human_bytes(result['planned_bytes'])} planned")
+        else:
+            counts: dict[str, int] = defaultdict(int)
+            for action in result["actions"]:
+                counts[action["status"]] += 1
+            print("  " + ", ".join(f"{count} {status}" for status, count in sorted(counts.items()))
+                  + f"; {_human_bytes(result['removed_bytes'])} removed")
         for action in result["actions"]:
-            print(f"  {action['reason']:<7} {_human_bytes(action['bytes']):>20}  {action['path']}")
+            print(f"  {action['status']:<16} {action['reason']:<7} "
+                  f"{_human_bytes(action['bytes']):>20}  {action['path']}")
     if result.get("skipped_families"):
         print("  skipped families: " + ", ".join(result["skipped_families"]))
     if "policy" in result:
@@ -671,7 +813,6 @@ def _action_path(config: Config, unit: Unit) -> str:
 def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
     result = _base_result("apply" if apply else "dry-run")
     result["policy"] = _policy(config)
-    lock_fds: dict[str, int] = {}
     root_fd = -1
     try:
         root_fd, units, entries, scan_errors, total = _scan(config)
@@ -695,7 +836,7 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
             if fd is None:
                 skipped.add(family)
             else:
-                lock_fds[family] = fd
+                os.close(fd)
 
         if apply:
             for family in families:
@@ -745,42 +886,61 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
             owner_counts = tracker.owner_counts
             removed_links: dict[tuple[int, int], int] = defaultdict(int)
             physically_freed: set[tuple[int, int]] = set()
+            grouped: dict[str, list[tuple[dict[str, Any], int]]] = {}
             for action, index in zip(result["actions"], ordered):
-                unit = units[index]
-                if unit.entry.family in skipped:
-                    action["status"] = "skipped-family"
+                grouped.setdefault(units[index].entry.family, []).append((action, index))
+            for family, batch in grouped.items():
+                family_fd = _family_lock(config, family, fcntl.LOCK_EX, nonblocking=True)
+                if family_fd is None:
+                    skipped.add(family)
+                    for action, _index in batch:
+                        action.update(status="skipped-family", bytes=0)
                     continue
                 try:
-                    current = _unit_current(root_fd, unit, config)
-                    cutoff = min_cutoff
-                    still_old = current is not None and current.last_use < cutoff
-                    still_expired = still_old and current.last_use < retention_cutoff
-                    if (not _same_snapshot(unit, current) or not still_old
-                            or (action["reason"] == "expired" and not still_expired)
-                            or (current is not None and current.env_excluded)):
-                        action["status"] = "skipped-changed"
-                        action["bytes"] = 0
-                        continue
-                    _native_clean(config, unit)
-                    if unit.entry.kind != "uv":
-                        _remove_unit(root_fd, unit)
-                    actual = 0
-                    for inode, size in unit.inodes.items():
-                        removed_links[inode] += 1
-                        if (removed_links[inode] == owner_counts[inode]
-                                and inode not in physically_freed):
-                            physically_freed.add(inode)
-                            actual += size
-                    action["bytes"] = actual
-                    action["status"] = "removed"
-                    result["removed_bytes"] += action["bytes"]
-                except FileNotFoundError:
-                    action["status"] = "skipped-changed"
-                    action["bytes"] = 0
-                except Exception as exc:
-                    action["status"] = "error"
-                    action["bytes"] = 0
-                    result["error"].append(f"{action['name']} {action['path']}: {exc}")
+                    if _busy_processes(family):
+                        skipped.add(family)
+                    for action, index in batch:
+                        unit = units[index]
+                        if unit.entry.family in skipped:
+                            action.update(status="skipped-family", bytes=0)
+                            continue
+                        try:
+                            current = _unit_current(root_fd, unit, config)
+                            cutoff = min_cutoff
+                            still_old = current is not None and current.last_use < cutoff
+                            still_expired = still_old and current.last_use < retention_cutoff
+                            if (not _same_snapshot(unit, current) or not still_old
+                                    or (action["reason"] == "expired" and not still_expired)
+                                    or (current is not None and current.env_excluded)):
+                                action["status"] = "skipped-changed"
+                                action["bytes"] = 0
+                                continue
+                            if not _delete_captured_unit(root_fd, unit, config, family_fd):
+                                action["status"] = "skipped-changed"
+                                action["bytes"] = 0
+                                continue
+                            actual = 0
+                            for inode, size in unit.inodes.items():
+                                removed_links[inode] += 1
+                                if (removed_links[inode] == owner_counts[inode]
+                                        and inode not in physically_freed):
+                                    physically_freed.add(inode)
+                                    actual += size
+                            action["bytes"] = actual
+                            action["status"] = "removed"
+                            result["removed_bytes"] += action["bytes"]
+                        except FileNotFoundError:
+                            action["status"] = "skipped-changed"
+                            action["bytes"] = 0
+                        except Exception as exc:
+                            action["status"] = "error"
+                            action["bytes"] = 0
+                            result["error"].append(f"{action['name']} {action['path']}: {exc}")
+                finally:
+                    # A native child's inherited lease remains valid if this
+                    # process is killed. Never explicitly unlock that lease.
+                    os.close(family_fd)
+            result["skipped_families"] = sorted(skipped)
             try:
                 final_units, final_entries, final_errors = _find_units(config, root_fd)
                 result["entries"] = final_entries
@@ -789,6 +949,9 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
             except OSError as exc:
                 result["error"].append(f"cannot rescan cache root: {exc}")
         return result, 1 if result["error"] else 0
+    except CleanupCancelled as exc:
+        result["error"].append(f"cleanup cancelled by signal {exc.signum}")
+        return result, 128 + exc.signum
     except RuntimeError as exc:
         result["error"].append(str(exc))
         return result, 1
@@ -798,11 +961,6 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
     finally:
         if root_fd >= 0:
             os.close(root_fd)
-        for fd in lock_fds.values():
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
 
 def main(argv: list[str] | None = None) -> int:

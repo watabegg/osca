@@ -3,47 +3,28 @@
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import os
-import signal
-import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 # Wrapper symlinks live in a different directory from launcher.py.
 sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
 import manager
+from process_runner import run
+from tool_resolution import resolve_tool, ToolResolutionError
+from install import managed_environment_keys
 
 
 DEFAULT_CONFIG = Path.home() / ".config/build-cache/config.json"
+DEPTH_ENV = "BUILD_CACHE_LAUNCH_DEPTH"
+MAX_LAUNCH_DEPTH = 16
 
 
 def _resolve_real_tool(tool_name: str, config: manager.Config, env: dict[str, str]) -> str | None:
-    """Return the first executable on PATH outside the wrapper directory."""
-    path_value = env.get("PATH", os.defpath)
-    wrapper_dir = os.path.normcase(os.path.abspath(config.bin_dir))
-    own_path = os.path.realpath(__file__)
-    for raw_dir in path_value.split(os.pathsep):
-        directory = raw_dir or os.curdir
-        absolute_dir = os.path.normcase(os.path.abspath(directory))
-        try:
-            if absolute_dir == wrapper_dir or os.path.realpath(absolute_dir) == os.path.realpath(wrapper_dir):
-                continue
-        except OSError:
-            continue
-        candidate = os.path.join(directory, tool_name)
-        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
-            continue
-        try:
-            if os.path.realpath(candidate) == own_path:
-                continue
-        except OSError:
-            continue
-        return candidate
-    return None
+    return resolve_tool(tool_name, wrapper_dir=config.bin_dir, environ=env,
+                        launcher_path=Path(__file__))
 
 
 def _lock_shared(config: manager.Config, family: str) -> int:
@@ -73,45 +54,30 @@ def _signal_exit_code(code: int) -> int:
     return 128 + -code if code < 0 else code
 
 
-def _run_child(executable: str, tool_name: str, argv: list[str], env: dict[str, str]) -> int:
-    # Supplying executable separately preserves argv[0] as the proxy name
-    # (notably cargo/rustc when the candidate is a rustup symlink).
-    child: subprocess.Popen[bytes] | None = None
-    pending_signals: list[int] = []
-    previous: dict[int, Any] = {}
-
-    def forward(signum: int, _frame: Any) -> None:
-        if child is None:
-            pending_signals.append(signum)
-        else:
-            try:
-                child.send_signal(signum)
-            except ProcessLookupError:
-                pass
-
-    watched = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT]
-    for sig in watched:
-        previous[sig] = signal.signal(sig, forward)
+def _run_child(executable: str, tool_name: str, argv: list[str], env: dict[str, str],
+               *, lock_fd: int | None = None) -> int:
+    env = dict(env)
+    env[DEPTH_ENV] = str(int(env.get(DEPTH_ENV, "0")) + 1)
     try:
-        child = subprocess.Popen([tool_name, *argv], executable=executable, env=env,
-                                 close_fds=True)
-        for sig in pending_signals:
-            try:
-                child.send_signal(sig)
-            except ProcessLookupError:
-                pass
-        return _signal_exit_code(child.wait())
+        result = run([tool_name, *argv], executable=executable, env=env,
+                     pass_fds=() if lock_fd is None else (lock_fd,))
+        return _signal_exit_code(result.returncode)
     except OSError as exc:
         print(f"build-cache launcher: cannot execute {tool_name}: {exc}", file=sys.stderr)
         return 127
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
 
 
 def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT_CONFIG,
            environ: dict[str, str] | None = None) -> int:
     env_source = os.environ if environ is None else environ
+    try:
+        depth = int(env_source.get(DEPTH_ENV, "0"))
+    except ValueError:
+        depth = -1
+    if not 0 <= depth < MAX_LAUNCH_DEPTH:
+        print(f"build-cache launcher: recursive tool dispatch detected for {tool_name} "
+              f"({DEPTH_ENV}={env_source.get(DEPTH_ENV)!r}); refusing to spawn", file=sys.stderr)
+        return 126
     try:
         config = manager.load_config(config_path)
     except manager.ConfigError as exc:
@@ -121,7 +87,11 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
     if tool_name not in config.tools:
         print(f"build-cache launcher: unknown tool {tool_name}", file=sys.stderr)
         return 127
-    executable = _resolve_real_tool(tool_name, config, dict(env_source))
+    try:
+        executable = _resolve_real_tool(tool_name, config, dict(env_source))
+    except ToolResolutionError as exc:
+        print(f"build-cache launcher: {exc}", file=sys.stderr)
+        return 127
     if executable is None:
         print(f"build-cache launcher: no executable found for {tool_name} on PATH", file=sys.stderr)
         return 127
@@ -137,13 +107,18 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
         lock_fd = _lock_shared(config, family)
         _touch_markers(config, family)
         child_env = dict(env_source)
+        for key in managed_environment_keys(config.state_dir) - config.environment.keys():
+            if key not in ("HOME", "CODEX_HOME", "BASH_ENV"):
+                child_env.pop(key, None)
         child_env.update(config.environment)
+        # Configuration must not reset the inherited recursion guard.
+        child_env[DEPTH_ENV] = str(depth)
         for protected in ("HOME", "CODEX_HOME"):
             if protected in env_source:
                 child_env[protected] = env_source[protected]
             else:
                 child_env.pop(protected, None)
-        code = _run_child(executable, tool_name, argv, child_env)
+        code = _run_child(executable, tool_name, argv, child_env, lock_fd=lock_fd)
     except (OSError, RuntimeError) as exc:
         print(f"build-cache launcher: {exc}", file=sys.stderr)
     finally:
@@ -152,10 +127,9 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
                 _touch_markers(config, family)
             except OSError as exc:
                 print(f"build-cache launcher: cannot update last-use marker: {exc}", file=sys.stderr)
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
+            # Closing our lease does not unlock a descriptor inherited by a
+            # still-running child if this launcher was forcibly terminated.
+            os.close(lock_fd)
     return code
 
 

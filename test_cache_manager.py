@@ -7,11 +7,13 @@ import fcntl
 import json
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -126,7 +128,8 @@ class ManagerTests(CacheFixture):
     def test_environment_file_excludes_its_whole_unit(self) -> None:
         unit = self.root / "build" / "workspace"
         unit.mkdir(parents=True)
-        secret = unit / ".env.production"
+        # Exercise the exclusion without creating or reading an environment file.
+        secret = unit / "protected-fixture"
         secret.write_text("must remain", encoding="utf-8")
         artifact = unit / "object.o"
         artifact.write_bytes(b"object" * 2000)
@@ -134,7 +137,9 @@ class ManagerTests(CacheFixture):
         config = self.config([{"name": "build", "relative": "build",
                                "family": "rust", "kind": "children"}])
 
-        result, code = manager.clean(config, apply=True)
+        original = manager._is_env_name
+        with mock.patch.object(manager, "_is_env_name", side_effect=lambda n: n == secret.name or original(n)):
+            result, code = manager.clean(config, apply=True)
 
         self.assertEqual(code, 0, result["error"])
         self.assertEqual(result["actions"], [])
@@ -223,8 +228,9 @@ class ManagerTests(CacheFixture):
         result, code = manager.clean(config, apply=True)
 
         self.assertEqual(code, 0, result["error"])
-        self.assertEqual(json.loads(log.read_text(encoding="utf-8")),
-                         ["cache", "clean", "--cache-dir", str(uv)])
+        arguments = json.loads(log.read_text(encoding="utf-8"))
+        self.assertEqual(arguments[:3], ["cache", "clean", "--cache-dir"])
+        self.assertTrue(arguments[3].startswith("/proc/self/fd/"))
         self.assertTrue(uv.is_dir())
         self.assertFalse((uv / "artifact").exists())
 
@@ -308,6 +314,55 @@ class LauncherTests(CacheFixture):
         marker = self.state / "last-use" / "go-tree"
         self.assertTrue(marker.is_file())
         self.assertGreater(marker.stat().st_mtime, OLD)
+
+    def test_inactive_mise_shim_falls_through_without_recursive_launch(self) -> None:
+        config, tools, real_go, _alias = self._wrapper_config()
+        shims = self.base / "shims"
+        shims.mkdir()
+        mise = make_executable(self.base / "mise", "#!/bin/sh\n"
+                              "if [ \"$1\" = settings ]; then echo true; exit 0; fi\n"
+                              "echo 'No version is set for shim: go' >&2\nexit 1\n")
+        (shims / "go").symlink_to(mise)
+        env = {"PATH": os.pathsep.join([str(self.bin_dir), str(shims), str(tools), os.defpath])}
+        self.assertEqual(launcher._resolve_real_tool("go", config, env), str(real_go))
+
+    def test_active_mise_resolves_selected_tool_with_wrappers_removed(self) -> None:
+        config, tools, real_go, _alias = self._wrapper_config()
+        shims = self.base / "shims"
+        shims.mkdir()
+        mise = make_executable(
+            self.base / "mise", "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            f"assert {str(self.bin_dir)!r} not in os.environ['PATH'].split(os.pathsep)\n"
+            "assert sys.argv[1:] == ['which', 'go']\n"
+            f"print({str(real_go)!r})\n",
+        )
+        (shims / "go").symlink_to(mise)
+        env = {"PATH": os.pathsep.join([str(self.bin_dir), str(shims), os.defpath])}
+        self.assertEqual(launcher._resolve_real_tool("go", config, env), str(real_go))
+
+    def test_recursive_dispatch_stops_even_when_cache_is_bypassed(self) -> None:
+        _config, tools, real_go, _alias = self._wrapper_config()
+        log = self.base / "dispatches"
+        make_executable(real_go,
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"sys.path.insert(0, {str(HERE)!r})\n"
+            "import launcher\n"
+            f"with open({str(log)!r}, 'a') as out: out.write('spawn\\n')\n"
+            f"raise SystemExit(launcher.launch('go', [], config_path={str(self.config_path)!r}))\n")
+        for bypass in ("0", "1"):
+            with self.subTest(bypass=bypass):
+                log.unlink(missing_ok=True)
+                env = dict(os.environ)
+                env["PATH"] = os.pathsep.join([str(self.bin_dir), str(tools), os.defpath])
+                env[launcher.DEPTH_ENV] = "0"
+                env["BUILD_CACHE_BYPASS"] = bypass
+                result = subprocess.run([str(real_go)], env=env, capture_output=True,
+                                        text=True, timeout=10)
+                self.assertEqual(result.returncode, 126, result.stderr)
+                self.assertIn("recursive tool dispatch detected", result.stderr)
+                self.assertEqual(len(log.read_text().splitlines()), launcher.MAX_LAUNCH_DEPTH + 1)
 
     def test_shared_lock_is_held_only_while_real_tool_runs(self) -> None:
         config, tools, _real_go, _alias = self._wrapper_config()

@@ -1,52 +1,73 @@
 # 共有ビルドキャッシュ運用ガイド
 
-利用者 watabegg の個人 PC において、人とエージェントによるビルド重複とディスク浪費を防ぐための共有ビルドキャッシュ運用ガイドです。保存先は `~/.cache/build-cache/`、設定は `~/.config/build-cache/config.json`、実装は `~/.local/share/build-cache/`、操作コマンドには `build-cache` を使用します。
+利用者 watabegg の個人 PC（Ubuntu x86_64）において、人とエージェントによるビルドの重複とディスク容量の浪費を防ぐための共有ビルドキャッシュ運用ガイドです。キャッシュの保存先は既定で `~/.cache/build-cache/`、設定は `~/.config/build-cache/config.json`、実装は `~/.local/share/build-cache/`、日常の操作コマンドには `build-cache` を使用します。
+
+設定管理（`manager.py`）では、最上位および各エントリで許可された設定キーを検証します。ルートディレクトリ（`root`）として `/`、ホームディレクトリ、広範なシステムディレクトリのほか、`state_dir`、`bin_dir`、設定ディレクトリ（`config`）、ネイティブバイナリ、実装コード自身を含むパスを拒否します。各キャッシュエントリは `root` 配下に解決されます。なお、任意の専用キャッシュディレクトリの指定は引き続き可能であり、`~/.cache` 配下のみへの配置を強制するものではありません。
 
 ## リポジトリ管理と再導入手順
 
 本構成は全 OS 向けの汎用インストーラーではなく、Ubuntu x86_64、Bash、user systemd、Python 3.11+、既存の Codex（`~/.codex/config.toml`）や Claude（`~/.claude/settings.json`）、uv を前提とした当 PC 向けの設定です。
 
-実装コードは GitHub のプライベートリポジトリ `watabegg/shared-build-cache`（ローカル配置: `~/shared-build-cache`）で管理し、従来の `~/.local/share/build-cache` はこのチェックアウト先へのシンボリックリンクとして既存の実行パスを維持します。リポジトリでは `README`、`manager.py`、`launcher.py`、`test_cache_manager.py`、`install.py`、`bootstrap.py`、`config.example.json`、`.gitignore` を追跡し、`bin/`、`wrappers/`、キャッシュ本体、認証情報、実設定バックアップ、作業用原稿は Git 対象外とします。
+実装コードは GitHub のプライベートリポジトリ `watabegg/shared-build-cache`（ローカル配置: `~/shared-build-cache`）で管理し、従来の `~/.local/share/build-cache` はこのチェックアウト先へのシンボリックリンクとして既存の実行パスを維持します。リポジトリでは `README`、`manager.py`、`launcher.py`、`process_runner.py`、`tool_resolution.py`、テストファイル（`test_*.py`）、`install.py`、`bootstrap.py`、`config.example.json`、`.gitignore` を追跡します。`bin/`、`wrappers/`、キャッシュ本体、認証情報、実設定バックアップ、作業用原稿、および `.env` や `.env.*` ファイルは Git 対象外として除外しています（インストーラーによるラッパー生成や設定バックアップの書き込みなど、実行時の必要な配置は行われます）。なお、`.env` および `.env.*` ファイルは読み書き・編集の対象としません。
+
+コードは `~/.local/share/build-cache` からリンクされた `~/shared-build-cache` に配置されています。
 
 - **新規取得とセットアップ**:
   `gh repo clone watabegg/shared-build-cache ~/shared-build-cache; cd ~/shared-build-cache; python3 bootstrap.py`
-  `bootstrap.py` は既存の `config.json` を保持し、未作成の場合のみ `config.example.json` から生成します。sccache 未導入時のみ公式 0.18.0 バイナリを SHA256 照合して取得します。ローカルの実設定変更時は `install.py` で再反映します。
+  `bootstrap.py` および `install.py` は、インポート時に副作用を持ちません。`bootstrap.py` は既存の `config.json` を保持し、未作成の場合のみ `config.example.json` から生成します。sccache 未導入時のみ公式 0.18.0 バイナリを SHA256 照合して取得します。
+  設定の反映や更新には `python3 ~/.local/share/build-cache/install.py` を実行します。変更処理の実行前に事前検証（preflight check）を行いますが、完全なトランザクション（不可分性）を保証するものではありません。変更前設定バックアップは `state_dir/backups/install-<random>/manifest.json` に非公開パーミッションで固有に保存されます。
 - **テスト方法**:
-  リポジトリ内で `python3 -B -m unittest -q test_cache_manager` を実行します（現在 12 件のテスト通過を確認済み）。
+  リポジトリ内のすべてのテスト（`test_*.py`）を検出・実行するため、`python3 -B -m unittest -q` の実行を推奨します。ResourceWarning をエラーとして扱う場合は、`python3 -B -W error::ResourceWarning -m unittest -q` を実行します。
 
 ## 対象範囲と除外対象
 
 - **Go**: `GOCACHE`、`GOTMPDIR`、`GOLANGCI_LINT_CACHE` を共通化します。`GOMODCACHE` は従来の `~/go/pkg/mod` に固定保持し、40GiB 掃除の対象外とします。
 - **Rust**: `CARGO_BUILD_BUILD_DIR` を共通 root 配下の `rust/build/{workspace-path-hash}` に集約します。同一ワークスペースは人とエージェントで共用し、別ワークスペースの中間生成物は隔離します。完成品 `target/` は従来位置を維持します（Cargo 1.96.1 で別置きと最終 lib 維持を実証）。`CARGO_INCREMENTAL=0` を前提に sccache 0.18.0（単独 8GiB）でコンパイル結果を共用します。
 - **Node / Python**: `npm_config_cache`、`TURBO_CACHE_DIR`、`PIP_CACHE_DIR`、`UV_CACHE_DIR` を設定して共通化します。
-- **対象外**: pnpm コマンドはロック対象ですが、パッケージストアは従来の共有保存先で保持し 40GiB 掃除の対象外です。Cargo registry/git、Go モジュールソース、`node_modules`、`venv`、Next.js の `.next` など共有に適さない各プロジェクト成果物、Docker、会話履歴は対象外です。すべての言語やフレームワークへの自動対応を断言するものではありません。
+- **対象外**: pnpm コマンドはロック対象ですが、パッケージストアは従来の共有保存先で保持し 40GiB 掃除の対象外です。Cargo registry/git、Go モジュールソース、`node_modules`、`venv`、Next.js の `.next` など各プロジェクト固有の成果物、Docker、会話履歴、`.env` および `.env.*` ファイルは対象外です。すべての言語やフレームワークへの自動対応を保証するものではありません。
 
 ## 環境設定とランチャー
 
-Bash（`.bashrc` / `.profile` / `BASH_ENV`）、Codex（`shell_environment_policy.set`）、Claude（`env`）、systemd ユーザー環境に同一値を設定し、Go/Cargo にはネイティブ設定も追加します。設定変更時は `python3 ~/.local/share/build-cache/install.py` で再反映します。
+Bash（`.bashrc` / `.profile` / `BASH_ENV`）、Codex（`shell_environment_policy.set`）、Claude（`env`）、systemd ユーザーマネージャー環境に同一値を設定し、Go/Cargo にはネイティブ設定も追加します。設定変更時は `python3 ~/.local/share/build-cache/install.py` で再反映します。
 
-`PATH` 先頭の `~/.local/share/build-cache/wrappers` には、拡張可能な対応候補のうち現在 `PATH` 上に存在する実ツールのランチャーのみを配置します（現環境では go、cargo、npm、npx、pnpm、uv、uvx、golangci-lint が有効。未導入の pip、pip3、turbo はランチャー未配置ですが、環境変数は設定済みです）。従来の `PATH` から実ツールを解決し、作業ディレクトリ（cwd）、引数、終了コードを保持して mise や rustup の選択を維持します。実行中は言語ごとの共有ロックを保持し（`pnpm exec` などの子コマンドも親 pnpm のロック対象）、排他ロックを用いる掃除と競合した場合は掃除を次回へ繰り越します。絶対パス直接起動や外部環境の独自設定は保護・共通化の保証外（通常は `PATH` 上のコマンドを利用）で、起動済みのエージェントやターミナルには遡及しません。
+- **環境変数の累積管理と削除反映**:
+  インストーラーは過去から現在までに管理した環境変数キーを `managed-environment.json` に累積記録します。設定変更前に保留中の所有キーを永続保存し、systemctl の反映成功まで `managed-environment.json` の記録上で直近の正常な環境を維持します。再試行時は、途中で失敗した前回のインストールで残ったキーも削除します。設定から除外された古い管理対象キーは、Codex、Claude、systemd マネージャー、生成されたシェルスクリプトや `environment.d`、Go/Cargo のネイティブ設定から自動的に削除されます。管理外の無関係な環境変数キーには手を加えません。
+  各設定ファイルは同階層の一時ファイルへの書き込みと fsync を経て `os.replace` によりアトミックに置き換えられ、元のパーミッションを保持します。各書き込みの前には非公開のバックアップとマニフェストが保存されます。TOML 設定では文全体の構文を解析し、複数行の配列や文字列、引用符付きのテーブルやキーに対応します。ただし、アトミック性はファイル単位であり、全設定を横断するトランザクションを保証するものではありません。
+  既存の稼働中プロセスに対して遡及的な変更は行われませんが、ランチャーラッパーが次回起動された際に、削除済みの管理対象キャッシュ環境変数を環境から自動で除去します。`BUILD_CACHE_BYPASS=1` による個別の環境変数オーバーライドはそのまま保持されます。
+- **ツールの直接解決（`tool_resolution`）とランチャー配置**:
+  `PATH` 先頭の `~/.local/share/build-cache/wrappers` には、拡張可能な対応候補のうち現在 `PATH` 上に存在する実ツールのランチャーのみを配置します（現環境では go、cargo、npm、npx、pnpm、uv、uvx、golangci-lint が有効。未導入の pip、pip3、turbo はランチャー未配置ですが、環境変数は設定済みです）。
+  ランチャー、セットアップ、`bootstrap.py` では共通の `tool_resolution` 機構を使用します。mise のシンボリックリンクやカスタム shim ディレクトリエイリアスを自動検出し、実行ファイルの実体を直接解決します。明示的に非アクティブであり、かつ mise のシステムフォールバックが許可されている場合のみフォールバックを行い、その他のエラーやタイムアウトが発生した場合は意図しない別ツールのバージョンを実行することを防ぐためエラー終了します。循環防止のための再帰呼び出し制限（`BUILD_CACHE_LAUNCH_DEPTH` 16 段）は、`BUILD_CACHE_BYPASS=1` による迂回時を含めて維持されます。
+- **プロセス管理（`process_runner`）とロック**:
+  ツールの実行は共有の `process_runner` が管理し、同一プロセスグループ内の子孫プロセスを監視してシグナルを転送します。Ctrl-Z や `fg` によるシェルのジョブ制御は停止・再開の引き継ぎにより維持されます。親プロセスの終了前に残存プロセスを停止させ、元の終了コードを維持して復帰します。
+  `pass_fds` を伴う実行では、ツールの起動前に別セッションでリース監視役（guardian）を開始します。guardian が元のプロセスグループ ID と開始時刻を登録した後にツールが実行されます。スーパーバイザーの稼働中はパイプ待機し、パイプ切断（EOF）を検知すると同一プロセスグループを走査して所属メンバーがいなくなるまでロックのリースを保持するため、`close_fds=True` で起動された孫プロセスも保護されます。ただし、guardian 自体が同時に強制終了された場合は保証外です。また、`setsid` などによりプロセスグループ外へ切り離されたデーモンプロセスは独自にライフサイクル管理を行う必要があります（sccache は後述の `stop-server` により制御）。なお、任意の子孫プロセスの完全な追跡や、あらゆる OOM（メモリ不足）の防止を保証するものではありません。
+  実行中は対象ファミリー（言語・ツール群）のみの共有ロックを取得し（`pnpm exec` などの子コマンドも親 pnpm のロック対象）、排他ロックを用いる掃除と競合した場合は掃除を次回へ繰り越します。絶対パス直接起動や外部環境の独自設定は保護・共通化の対象外（通常は `PATH` 上のコマンドを利用）です。
 
 ## 自動掃除と容量管理
 
-systemd user timer `build-cache-clean.timer` により毎日（最大 30 分のずれ）実行されます（PC 停止分は次回ログイン時等に実行）。削除は対象 root 内のみ行われます。
-- **削除基準**: 7 日未使用のものを削除後、40GiB 目標まで古い順に削除します。直近 24 時間以内および使用中は保護され、目標を一時超過し得ます。
-- **判定単位**: Go はエントリ単位 mtime（Go 自体が利用時に更新）、Rust はワークスペースごと、他（npm, pip, uv, Turbo, sccache）はキャッシュ全体単位です。判定はファイル atime/mtime とランチャーマーカーを用い、内容スキャンや厳密な全アクセス追跡（OS 精度は日単位程度）はしません。
-- **ツール連携**: uv は公式 `uv cache clean` を利用します。sccache は Rust 非使用時にサーバーを停止して掃除します。ツール側の自動掃除で全体 TTL より早く消える場合もあります。
+systemd user timer `build-cache-clean.timer` により毎日（最大 30 分のずれ）実行されます（PC 停止分は次回ログイン時等に実行）。削除は対象 `root` 内でのみ行われます。
+- **削除基準**: 7 日未使用のものを削除後、40GiB 目標まで古い順に削除します。直近 24 時間以内および使用中のデータは保護され、一時的に容量目標を超過することがあります（これらの既定値に変更はありません）。
+- **判定単位とエラー処理**: Go はエントリ単位 mtime（Go 自体が利用時に更新）、Rust はワークスペースごと、他（npm, pip, uv, Turbo, sccache）はキャッシュ全体単位です。判定にはファイル atime/mtime とランチャーマーカーを用い、内容スキャンや厳密な全アクセス追跡（OS 精度は日単位程度）は行いません。マーカー読み取りにおいてファイル不在以外のエラーが発生した場合は、安全側に倒してエラーとして処理し、当該単位の掃除をスキップします。
+- **ファミリーロックとタイムアウト**: 掃除実行時は、現在掃除を行っているファミリーのロックのみを取得します。ネイティブコマンドの実行は 60 秒でタイムアウトし、ロックを解放する前にプロセスグループを確実に停止します。ただし、終了できないカーネル I/O 待ちが発生している場合は、プロセスの終了が遅延する可能性があります。
+- **安全な隔離・削除手順**:
+  削除対象に選定されたファイルやディレクトリツリーは、同一親階層の専用一時ディレクトリ `.build-cache-clean-<UUID>` へアトミックなリネームによって隔離されます。隔離後に inode やフィンガープリントを再検証し、捕捉に成功したオブジェクトのみを削除します。これにより、公開パスが再作成されても掃除処理が誤って新しいパスへ向けられることはありません。
+  uv のキャッシュ掃除では、`/proc/self/fd/N` を通じてディレクトリのファイルディスクリプタを固定（ピン留め）した状態で、公式のネイティブコマンド `uv cache clean` を実行します。
+  掃除処理が失敗した場合は、新しく作成されたデータを上書きすることなく、隔離先に残ったディレクトリを元のパスへ戻します。公開パスと競合した場合はデータを保持したまま復旧先の位置を報告します（ネイティブコマンドやツリー削除によって既に削除されたデータは復元できません）。なお、同一ユーザー権限による悪意のある任意の攻撃が不可能であるとは主張しません。
+- **ツール連携**: sccache は Rust 非使用時にサーバーを停止（`stop-server`）して掃除します。ツール側の自動掃除により、全体の TTL より早くデータが消滅する場合もあります。
 
 ## 運用コマンドと例外
 
 - `build-cache status`: 容量確認（`--json` で JSON 出力）
-- `build-cache clean`: 削除予定 dry-run（`--apply` で実行）
+- `build-cache clean`: 削除予定の dry-run。削除予定バイト数（planned bytes）のサマリーを表示
+- `build-cache clean --apply`: 実際の削除を実行。削除成功（removed）、スキップ（skipped）、エラー（errors）を区別して報告
 - `systemctl --user list-timers build-cache-clean.timer`: タイマー予定確認
 - `journalctl --user -u build-cache-clean.service -n 30`: ログ確認
 - `systemctl --user disable --now build-cache-clean.timer`: 自動掃除停止
 
 既存ターミナルは `source ~/.config/build-cache/shell.sh`、エージェントは再起動で反映します（通常手作業での環境変数指定は不要）。
-一時例外は `BUILD_CACHE_BYPASS=1` と必要な環境変数を明示し、設定強制とロックのみを迂回します（シェルやネイティブ設定は解除されず、独自キャッシュ作成時は要後始末）。
-変更前設定バックアップは `~/.local/state/build-cache/backups/<時刻>/manifest.json` に保存されますが、秘密情報を含み得るため非公開です。なお、各言語ツールのロックや期限・容量掃除、シグナル伝達、環境設定の反映、systemd タイマー動作、Rust での sccache 共有と成果物維持といった基本機能の単体テスト（12 項目）および動作確認は完了しています（すべての実案件やフレームワークでの動作を保証するものではありません）。
+一時例外は `BUILD_CACHE_BYPASS=1` と必要な環境変数を明示し、設定強制とロックのみを迂回します（シェルやネイティブ設定は解除されず、独自キャッシュ作成時は要後始末）。通常利用で `BUILD_CACHE_LAUNCH_DEPTH` を手動設定する必要はありません。
 
 ## 根拠リンク
+
 - https://doc.rust-lang.org/cargo/reference/build-cache.html
 - https://github.com/mozilla/sccache/blob/main/docs/Rust.md
 - https://docs.astral.sh/uv/concepts/cache/
