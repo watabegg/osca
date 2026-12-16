@@ -84,6 +84,74 @@ class CacheFixture(unittest.TestCase):
 
 
 class ManagerTests(CacheFixture):
+    def test_scheduled_wait_probes_without_blocking_and_times_out(self):
+        config = self.config([dict(name="go", relative="build", family="go", kind="go")])
+        shared = manager._family_lock(config, "go", fcntl.LOCK_SH, nonblocking=False)
+        try:
+            with mock.patch.object(time, "monotonic", side_effect=[0, 0, 0, 10]), \
+                 mock.patch.object(time, "sleep") as sleep:
+                manager._wait_for_go(config, 10)
+                sleep.assert_called_once_with(10)
+        finally:
+            os.close(shared)
+        with mock.patch.object(time, "sleep") as sleep:
+            manager._wait_for_go(config, 10)
+            sleep.assert_not_called()
+        os.close(manager._family_lock(config, "go", fcntl.LOCK_SH, nonblocking=True))
+
+    def test_go_executable_directories_count_and_use_newest_child(self):
+        shard = self.root / "build" / "ab"
+        old, fresh, unknown = (shard / ("ab" + c * 62 + suffix)
+                               for c, suffix in (("a", "-d"), ("b", "-d"), ("c", "-a")))
+        for directory in (old, fresh, unknown):
+            directory.mkdir(parents=True)
+            (directory / "program").write_bytes(b"x" * 8192)
+            age_tree(directory, OLD)
+        os.utime(fresh / "program")
+        config = self.config([dict(name="go", relative="build", family="go", kind="go")])
+        before, code = manager.status(config)
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(before["total_bytes"], 16384)
+        result, code = manager.clean(config, apply=True)
+        self.assertEqual(code, 0, result["error"])
+        self.assertFalse(old.exists())
+        self.assertTrue((fresh / "program").exists())
+        self.assertTrue((unknown / "program").exists())
+        self.assertEqual(result["removed_bytes"], before["total_bytes"] - result["remaining_bytes"])
+
+    def test_low_space_relaxes_only_go_build_cap_and_respects_lock(self):
+        build = self.root / "build"
+        entries = [dict(name=name, relative=name, family="go", kind="go")
+                   for name in ("build", "lint")]
+        config = self.config(entries, environment={"GOCACHE": str(build)})
+        old = build / "ab" / ("ab" * 32 + "-d")
+        fresh = build / "ab" / ("ab" * 32 + "-a")
+        lint = self.root / "lint" / "ab" / old.name
+        for path, hours in ((old, 8), (fresh, 5), (lint, 10)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x" * 8192)
+            age_tree(path, time.time() - hours * 3600)
+        self.assertFalse(manager.clean(config, apply=False)[0]["actions"])
+        config.low_space_threshold_bytes = 40 * 2**30
+        with mock.patch.object(os, "fstatvfs", return_value=mock.Mock(f_bavail=40, f_frsize=2**30)) as fs:
+            self.assertFalse(manager.clean(config, apply=False)[0]["actions"])
+            fs.return_value.f_bavail = 39
+            config.max_bytes = 2**30
+            self.assertFalse(manager.clean(config, apply=False)[0]["actions"])
+            config.max_bytes = 0
+            shared = manager._family_lock(config, "go", fcntl.LOCK_SH, nonblocking=False)
+            try:
+                self.assertFalse(manager.clean(config, apply=True)[0]["actions"])
+            finally:
+                os.close(shared)
+            plan, _ = manager.clean(config, apply=False)
+            self.assertEqual([a["reason"] for a in plan["actions"]], ["pressure"])
+            result, code = manager.clean(config, apply=True)
+        self.assertEqual(code, 0, result["error"])
+        self.assertEqual(result["removed_bytes"], plan["planned_bytes"])
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists() and lint.exists())
+
     def test_dry_run_preserves_files_and_plans_expired_cap_and_recent_units(self) -> None:
         entry = {"name": "cargo-build", "relative": "rust-build", "family": "rust",
                  "kind": "children", "depth": 2}
@@ -282,6 +350,47 @@ class ManagerTests(CacheFixture):
 
 
 class LauncherTests(CacheFixture):
+    def test_lookup_cannot_reenter_launcher_with_unchanged_depth(self):
+        self._wrapper_config()
+        for bypass in ("0", "1"):
+            depths = []
+
+            def lookup(name, config, env):
+                depths.append(env[launcher.DEPTH_ENV])
+                if len(depths) == 1:  # Simulate a mise hook dispatching the wrapper again.
+                    nested = launcher.launch(name, [], config_path=config.path, environ=env)
+                    self.assertEqual(nested, 126)
+                return None
+
+            env = {launcher.DEPTH_ENV: str(launcher.MAX_LAUNCH_DEPTH - 1),
+                   "BUILD_CACHE_BYPASS": bypass}
+            with self.subTest(bypass=bypass), mock.patch.object(launcher, "_resolve_real_tool", lookup), \
+                 mock.patch.object(launcher, "_run_child") as run, mock.patch("sys.stderr"):
+                self.assertEqual(launcher.launch("go", [], config_path=self.config_path, environ=env), 127)
+                self.assertEqual(depths, [str(launcher.MAX_LAUNCH_DEPTH)])
+                run.assert_not_called()
+
+    def test_postgres_npx_only_holds_its_own_cache_lock(self):
+        config = self.config([dict(name="npx-mcp", relative="node/npx-mcp",
+                                   family="npx-mcp", kind="tree"),
+                              dict(name="npm", relative="node/npm", family="node", kind="tree")],
+                             environment={"npm_config_cache": str(self.root / "node/npm")})
+        config.tools["npx"] = "node"
+
+        def probe(executable, name, args, env, *, lock_fd):
+            self.assertEqual(env["npm_config_cache"], str(self.root / "node" / expected))
+            self.assertIsNone(manager._family_lock(config, locked, fcntl.LOCK_EX, nonblocking=True))
+            other = "node" if locked == "npx-mcp" else "npx-mcp"
+            os.close(manager._family_lock(config, other, fcntl.LOCK_EX, nonblocking=True))
+            return 0
+
+        with mock.patch.object(manager, "load_config", return_value=config), \
+             mock.patch.object(launcher, "_resolve_real_tool", return_value="/test/npx"), \
+             mock.patch.object(launcher, "_run_child", side_effect=probe):
+            for package, expected, locked in (("@modelcontextprotocol/server-postgres@0.6.2", "npx-mcp", "npx-mcp"),
+                                              ("@modelcontextprotocol/server-postgres-other", "npm", "node")):
+                self.assertEqual(launcher.launch("npx", ["-y", package], environ={}), 0)
+
     def _wrapper_config(self) -> tuple[manager.Config, Path, Path, Path]:
         tools = self.base / "real-tools"
         tools.mkdir()

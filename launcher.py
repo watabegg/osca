@@ -20,6 +20,7 @@ from install import managed_environment_keys
 DEFAULT_CONFIG = Path.home() / ".config/build-cache/config.json"
 DEPTH_ENV = "BUILD_CACHE_LAUNCH_DEPTH"
 MAX_LAUNCH_DEPTH = 16
+POSTGRES_SERVER = "@modelcontextprotocol/server-postgres"
 
 
 def _resolve_real_tool(tool_name: str, config: manager.Config, env: dict[str, str]) -> str | None:
@@ -88,7 +89,11 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
         print(f"build-cache launcher: unknown tool {tool_name}", file=sys.stderr)
         return 127
     try:
-        executable = _resolve_real_tool(tool_name, config, dict(env_source))
+        # A mise lookup can itself run hooks before the real tool is launched.
+        # Give lookup subprocesses the same depth as the eventual child.
+        lookup_env = dict(env_source)
+        lookup_env[DEPTH_ENV] = str(depth + 1)
+        executable = _resolve_real_tool(tool_name, config, lookup_env)
     except ToolResolutionError as exc:
         print(f"build-cache launcher: {exc}", file=sys.stderr)
         return 127
@@ -101,6 +106,16 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
         return _run_child(executable, tool_name, argv, dict(env_source))
 
     family = config.tools[tool_name]
+    # Long-running MCP servers must keep a lease on their installed packages
+    # without preventing cleanup of ordinary npm and Turbo caches.
+    mcp_cache = None
+    if (tool_name == "npx" and len(argv) >= 2 and argv[0] in ("-y", "--yes")
+            and (argv[1] == POSTGRES_SERVER or argv[1].startswith(POSTGRES_SERVER + "@"))):
+        for entry in config.entries:
+            if entry.name == "npx-mcp" and entry.family == "npx-mcp" and entry.kind == "tree":
+                family = entry.family
+                mcp_cache = str(config.root / entry.relative)
+                break
     lock_fd = -1
     code = 1
     try:
@@ -111,6 +126,9 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
             if key not in ("HOME", "CODEX_HOME", "BASH_ENV"):
                 child_env.pop(key, None)
         child_env.update(config.environment)
+        if mcp_cache is not None:
+            child_env.pop("NPM_CONFIG_CACHE", None)
+            child_env["npm_config_cache"] = mcp_cache
         # Configuration must not reset the inherited recursion guard.
         child_env[DEPTH_ENV] = str(depth)
         for protected in ("HOME", "CODEX_HOME"):

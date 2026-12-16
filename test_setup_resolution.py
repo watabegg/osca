@@ -343,6 +343,10 @@ class SetupTests(unittest.TestCase):
             )
 
         self.assertNotEqual(first_backup, second_backup)
+        timer = (self.home / ".config/systemd/user/build-cache-clean.timer").read_text()
+        self.assertIn("OnCalendar=*-*-* 00/3:00:00", timer)
+        service = (self.home / ".config/systemd/user/build-cache-clean.service").read_text()
+        self.assertIn("--summary --wait-for-go 1800", service)
         self.assertEqual(first_backup.stat().st_mode & 0o777, 0o700)
         self.assertEqual(second_backup.stat().st_mode & 0o777, 0o700)
         self.assertTrue((first_backup / "manifest.json").is_file())

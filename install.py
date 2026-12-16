@@ -899,18 +899,18 @@ Description=Prune shared build caches (7 days unused, 40 GiB target)
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 %h/.local/share/build-cache/manager.py clean --apply --json
+ExecStart=/usr/bin/python3 %h/.local/share/build-cache/manager.py clean --apply --json --summary --wait-for-go 1800
 Nice=15
 IOSchedulingClass=idle
-TimeoutStartSec=10min
+TimeoutStartSec=40min
 """
     systemd_timer = """[Unit]
-Description=Daily shared build cache cleanup
+Description=Shared build cache cleanup every three hours
 
 [Timer]
-OnCalendar=daily
+OnCalendar=*-*-* 00/3:00:00
 Persistent=true
-RandomizedDelaySec=30min
+RandomizedDelaySec=5min
 
 [Install]
 WantedBy=timers.target

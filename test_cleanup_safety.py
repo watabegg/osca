@@ -173,6 +173,26 @@ class CleanupSafetyTests(CacheFixture):
         self.assertEqual(target.read_bytes(), b"new-data")
         self.assertEqual(result["actions"][0]["status"], "skipped-changed")
 
+    def test_changed_go_executable_is_restored_after_capture(self):
+        target = self.root / "go" / "ab" / ("ab" * 32 + "-d")
+        target.mkdir(parents=True)
+        program = target / "program"
+        program.write_bytes(b"old")
+        age_tree(target, OLD)
+        config = self.config([dict(name="go", relative="go", family="go", kind="go")])
+        capture = manager._delete_captured_unit
+
+        def change_child(*args):
+            program.write_bytes(b"new executable")
+            return capture(*args)
+
+        with mock.patch.object(manager, "_delete_captured_unit", change_child):
+            result, code = manager.clean(config, apply=True)
+        self.assertEqual(code, 0, result["error"])
+        self.assertEqual(result["actions"][0]["status"], "skipped-changed")
+        self.assertEqual(result["removed_bytes"], 0)
+        self.assertEqual(program.read_bytes(), b"new executable")
+
     def test_clean_holds_only_current_family_lock(self):
         root, config = self.tree("uv")
         other = self.root / "node"

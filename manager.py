@@ -28,6 +28,7 @@ TOOL_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 NATIVE_TIMEOUT = 60.0
+LOW_SPACE_GO_HOURS = 6
 
 
 class ConfigError(ValueError):
@@ -54,6 +55,7 @@ class Config:
     retention_days: float
     max_bytes: int
     min_age_hours: float
+    low_space_threshold_bytes: int
     environment: dict[str, str]
     tools: dict[str, str]
     entries: list[Entry]
@@ -102,7 +104,7 @@ def load_config(path: Path | str = DEFAULT_CONFIG, *, data: dict[str, Any] | Non
         raise ConfigError("config must be a JSON object")
     unknown = set(raw) - {"root", "state_dir", "bin_dir", "real_sccache", "real_uv",
                           "retention_days", "max_bytes", "min_age_hours", "environment",
-                          "tools", "entries"}
+                          "tools", "entries", "low_space_threshold_bytes"}
     if unknown:
         raise ConfigError(f"unknown config keys: {', '.join(sorted(unknown))}")
 
@@ -212,6 +214,8 @@ def load_config(path: Path | str = DEFAULT_CONFIG, *, data: dict[str, Any] | Non
         retention_days=float(number("retention_days")),
         max_bytes=int(number("max_bytes", integer=True)),
         min_age_hours=float(number("min_age_hours")),
+        low_space_threshold_bytes=(int(number("low_space_threshold_bytes", integer=True))
+                                   if "low_space_threshold_bytes" in raw else 0),
         environment=dict(environment), tools=dict(tools), entries=entries,
         real_sccache=real_sccache, real_uv=real_uv,
     )
@@ -307,10 +311,11 @@ def _walk_unit(root_fd: int, entry: Entry, parts: tuple[str, ...], *, include_ro
             name = child.name
             if _is_env_name(name):
                 env_excluded = True
+                continue
             st = child.stat(follow_symlinks=False)
             rel = "/".join(prefix + (name,))
             add(st, rel, count_size=True)
-            if stat.S_ISDIR(st.st_mode) and not _is_env_name(name):
+            if stat.S_ISDIR(st.st_mode):
                 child_fd = os.open(name, DIR_FLAGS, dir_fd=fd)
                 try:
                     visit(child_fd, prefix + (name,))
@@ -383,12 +388,25 @@ def _find_units(config: Config, root_fd: int) -> tuple[list[Unit], list[dict[str
                                 continue
                             try:
                                 st = item.stat(follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
                             except OSError as exc:
                                 errors.append(f"{entry.name}/{shard.name}/{item.name}: {exc}")
                                 continue
+                            rel = entry.parts + (shard.name, item.name)
+                            if stat.S_ISDIR(st.st_mode) and item.name.endswith("-d"):
+                                # Go stores cached executables inside digest directories.
+                                # Use the same capture and revalidation as other directory units.
+                                try:
+                                    unit = _walk_unit(root_fd, replace(entry, kind="children"), rel,
+                                                      include_root=True, root_stat=st)
+                                except FileNotFoundError:
+                                    continue
+                                units.append(unit)
+                                entry_inode_sizes.update(unit.inodes)
+                                continue
                             if not stat.S_ISREG(st.st_mode):
                                 continue
-                            rel = entry.parts + (shard.name, item.name)
                             unit = Unit(entry, rel, inode_key(st), {inode_key(st): allocated_bytes(st)},
                                         st.st_mtime, ((".", st.st_dev, st.st_ino, st.st_mode,
                                                       st.st_size, st.st_mtime_ns, 0,
@@ -402,12 +420,16 @@ def _find_units(config: Config, root_fd: int) -> tuple[list[Unit], list[dict[str
                     with os.scandir(parent_fd) as scan:
                         children = sorted(scan, key=lambda item: item.name)
                     for child in children:
+                        if _is_env_name(child.name):
+                            continue
                         try:
                             st = child.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
                         except OSError as exc:
                             errors.append(f"{entry.name}/{child.name}: {exc}")
                             continue
-                        if (not stat.S_ISDIR(st.st_mode) or _is_env_name(child.name)
+                        if (not stat.S_ISDIR(st.st_mode)
                                 or child.name.startswith(".build-cache-clean-")):
                             continue
                         parts = prefix + (child.name,)
@@ -423,6 +445,9 @@ def _find_units(config: Config, root_fd: int) -> tuple[list[Unit], list[dict[str
                             continue
                         try:
                             unit = _walk_unit(root_fd, entry, parts, include_root=True, root_stat=st)
+                        except FileNotFoundError:
+                            # A concurrent build can finish and remove its temporary tree.
+                            continue
                         except OSError as exc:
                             errors.append(f"{entry.name}/{child.name}: {exc}")
                             continue
@@ -584,6 +609,9 @@ def _remove_unit(root_fd: int, unit: Unit) -> None:
 
 def _native_clean(config: Config, unit: Unit, *, directory_fd: int | None = None,
                   lock_fd: int | None = None) -> None:
+    # Avoid re-reading the launcher registry once per Go object under the lock.
+    if unit.entry.kind != "uv" and not unit.entry.stop_sccache:
+        return
     from process_runner import run
     from install import managed_environment_keys
 
@@ -707,6 +735,9 @@ def _output(result: dict[str, Any], as_json: bool) -> None:
     if "entries" in result:
         for entry in result["entries"]:
             print(f"  {entry['name']:<24} {_human_bytes(entry['bytes']):>20}  ({entry['kind']}, {entry['family']})")
+    if "action_counts" in result:
+        print(f"  {_human_bytes(result['planned_bytes'])} planned, "
+              f"{_human_bytes(result['removed_bytes'])} removed")
     if result.get("actions"):
         if mode == "dry-run":
             print(f"  {len(result['actions'])} unit(s) planned; "
@@ -725,7 +756,9 @@ def _output(result: dict[str, Any], as_json: bool) -> None:
     if "policy" in result:
         policy = result["policy"]
         print(f"  policy: retention={policy['retention_days']} days, max={_human_bytes(policy['max_bytes'])}, "
-              f"minimum age={policy['min_age_hours']} hours")
+              f"minimum age={policy['effective_min_age_hours']} hours")
+        if policy["low_space"]:
+            print(f"  low disk space: Go build minimum age for cap={LOW_SPACE_GO_HOURS} hours")
     for error in result.get("error", []):
         print(f"  error: {error}", file=sys.stderr)
 
@@ -759,26 +792,34 @@ def _scan(config: Config) -> tuple[int, list[Unit], list[dict[str, Any]], list[s
     return root_fd, units, entries, errors, total
 
 
-def _policy(config: Config) -> dict[str, Any]:
+def _policy(config: Config, root_fd: int, total: int) -> dict[str, Any]:
+    low_space = False
+    if root_fd >= 0 and config.low_space_threshold_bytes and total > config.max_bytes:
+        fs = os.fstatvfs(root_fd)
+        low_space = fs.f_bavail * fs.f_frsize < config.low_space_threshold_bytes
     return {"retention_days": config.retention_days, "max_bytes": config.max_bytes,
+            "low_space_threshold_bytes": config.low_space_threshold_bytes,
+            "low_space": low_space, "low_space_go_hours": LOW_SPACE_GO_HOURS,
             "min_age_hours": config.min_age_hours, "effective_min_age_hours": max(24.0, config.min_age_hours)}
 
 
 def status(config: Config) -> tuple[dict[str, Any], int]:
     result = _base_result("status")
-    result["policy"] = _policy(config)
+    root_fd = -1
     try:
         root_fd, units, entries, errors, total = _scan(config)
+        result["policy"] = _policy(config, root_fd, total)
         result["entries"] = entries
         result["total_bytes"] = total
         result["remaining_bytes"] = total
         result["error"] = errors
-        if root_fd >= 0:
-            os.close(root_fd)
         return result, 1 if errors else 0
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         result["error"] = [str(exc)]
         return result, 1
+    finally:
+        if root_fd >= 0:
+            os.close(root_fd)
 
 
 class _ReclaimTracker:
@@ -812,10 +853,10 @@ def _action_path(config: Config, unit: Unit) -> str:
 
 def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
     result = _base_result("apply" if apply else "dry-run")
-    result["policy"] = _policy(config)
     root_fd = -1
     try:
         root_fd, units, entries, scan_errors, total = _scan(config)
+        result["policy"] = _policy(config, root_fd, total)
         result["entries"] = entries
         result["total_bytes"] = total
         result["remaining_bytes"] = total
@@ -838,19 +879,26 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
             else:
                 os.close(fd)
 
-        if apply:
-            for family in families:
-                if family in skipped:
-                    continue
-                if _busy_processes(family):
-                    skipped.add(family)
+        for family in families:
+            if family not in skipped and _busy_processes(family):
+                skipped.add(family)
 
         result["skipped_families"] = sorted(skipped)
         eligible = [i for i, unit in enumerate(units)
                     if unit.entry.family not in skipped and not unit.env_excluded
                     and sum(unit.inodes.values()) > 0]
         now = time.time()
-        min_cutoff = now - max(24.0, config.min_age_hours) * 3600
+        min_cutoff = now - result["policy"]["effective_min_age_hours"] * 3600
+        go_cutoff = now - LOW_SPACE_GO_HOURS * 3600
+        go_build = {entry.name for entry in config.entries
+                    if entry.kind == "go" and entry.family == "go"
+                    and str(config.root / entry.relative) == config.environment.get("GOCACHE")}
+
+        def cap_cutoff(unit: Unit) -> float:
+            if result["policy"]["low_space"] and unit.entry.name in go_build:
+                return go_cutoff
+            return min_cutoff
+
         retention_cutoff = now - config.retention_days * 86400
         expired = [i for i in eligible if units[i].last_use < min_cutoff
                    and units[i].last_use < retention_cutoff]
@@ -865,12 +913,13 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
             reasons[index] = "expired"
             marginal_bytes[index] = tracker.select(index)
             ordered.append(index)
-        for index in sorted((i for i in eligible if i not in selected and units[i].last_use < min_cutoff),
+        for index in sorted((i for i in eligible
+                             if i not in selected and units[i].last_use < cap_cutoff(units[i])),
                             key=lambda i: (units[i].last_use, units[i].path)):
             if total - tracker.reclaimable <= config.max_bytes:
                 break
             selected.add(index)
-            reasons[index] = "cap"
+            reasons[index] = "cap" if units[index].last_use < min_cutoff else "pressure"
             marginal_bytes[index] = tracker.select(index)
             ordered.append(index)
         planned = tracker.reclaimable
@@ -906,7 +955,7 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
                             continue
                         try:
                             current = _unit_current(root_fd, unit, config)
-                            cutoff = min_cutoff
+                            cutoff = cap_cutoff(unit) if action["reason"] == "pressure" else min_cutoff
                             still_old = current is not None and current.last_use < cutoff
                             still_expired = still_old and current.last_use < retention_cutoff
                             if (not _same_snapshot(unit, current) or not still_old
@@ -963,6 +1012,20 @@ def clean(config: Config, *, apply: bool) -> tuple[dict[str, Any], int]:
             os.close(root_fd)
 
 
+def _wait_for_go(config: Config, seconds: int) -> None:
+    """Let scheduled cleanup catch an idle window without queueing ahead of builds."""
+    if not any(entry.family == "go" for entry in config.entries):
+        return
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        probe = _family_lock(config, "go", fcntl.LOCK_EX, nonblocking=True)
+        if probe is not None:
+            os.close(probe)
+            if not _busy_processes("go"):
+                return
+        time.sleep(max(0, min(15, deadline - time.monotonic())))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="config JSON path")
@@ -971,12 +1034,22 @@ def main(argv: list[str] | None = None) -> int:
     status_parser.add_argument("--json", action="store_true")
     clean_parser = sub.add_parser("clean", help="plan cache cleanup (dry-run by default)")
     clean_parser.add_argument("--apply", action="store_true", help="perform the planned cleanup")
+    clean_parser.add_argument("--wait-for-go", type=int, default=0, metavar="SECONDS",
+                              help="wait up to SECONDS for idle Go tools before scanning")
+    clean_parser.add_argument("--summary", action="store_true", help="omit individual file paths")
     clean_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     mode = "status" if args.command == "status" else ("apply" if args.apply else "dry-run")
     try:
         config = load_config(args.config)
+        if args.command == "clean" and args.wait_for_go:
+            _wait_for_go(config, args.wait_for_go)
         result, code = status(config) if args.command == "status" else clean(config, apply=args.apply)
+        if args.command == "clean" and args.summary:
+            counts: dict[str, int] = defaultdict(int)
+            for action in result.pop("actions"):
+                counts[action["status"]] += 1
+            result["action_counts"] = dict(counts)
     except (ConfigError, OSError, ValueError) as exc:
         result = _base_result(mode)
         result["error"] = [str(exc)]

@@ -5,6 +5,7 @@
   "retention_days": 7,
   "max_bytes": 42949672960,
   "min_age_hours": 24,
+  "low_space_threshold_bytes": 42949672960,
   "environment": {
     "GOCACHE": "/home/watabegg/.cache/build-cache/go/build",
     "GOTMPDIR": "/home/watabegg/.cache/build-cache/go/tmp",
@@ -76,6 +77,12 @@
       "name": "npm",
       "relative": "node/npm",
       "family": "node",
+      "kind": "tree"
+    },
+    {
+      "name": "npx-mcp",
+      "relative": "node/npx-mcp",
+      "family": "npx-mcp",
       "kind": "tree"
     },
     {
