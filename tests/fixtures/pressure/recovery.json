@@ -1,0 +1,8 @@
+[
+  {"available_kib":10485760,"cpu":2,"memory":0,"io":0},
+  {"available_kib":10485760,"cpu":40,"memory":0,"io":0},
+  {"available_kib":1048576,"cpu":10,"memory":2,"io":0},
+  {"available_kib":10485760,"cpu":2,"memory":0,"io":0},
+  {"available_kib":10485760,"cpu":2,"memory":0,"io":0},
+  null
+]

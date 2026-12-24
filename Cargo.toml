@@ -1,0 +1,19 @@
+[package]
+name = "sbc_core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "build-cache"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml_edit = "0.22"
+
+[dev-dependencies]
+tempfile = "3"

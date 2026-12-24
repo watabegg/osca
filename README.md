@@ -2,15 +2,57 @@
 
 利用者 watabegg の個人 PC（Ubuntu x86_64）において、人とエージェントによるビルドの重複とディスク容量の浪費を防ぐための共有ビルドキャッシュ運用ガイドです。キャッシュの保存先は既定で `~/.cache/build-cache/`、設定は `~/.config/build-cache/config.json`、実装は `~/.local/share/build-cache/`、日常の操作コマンドには `build-cache` を使用します。
 
-設定管理（`manager.py`）では、最上位および各エントリで許可された設定キーを検証します。ルートディレクトリ（`root`）として `/`、ホームディレクトリ、広範なシステムディレクトリのほか、`state_dir`、`bin_dir`、設定ディレクトリ（`config`）、ネイティブバイナリ、実装コード自身を含むパスを拒否します。各キャッシュエントリは `root` 配下に解決されます。なお、任意の専用キャッシュディレクトリの指定は引き続き可能であり、`~/.cache` 配下のみへの配置を強制するものではありません。
+## このPCの稼働版
+
+Rustのリリースビルドを `~/.local/share/sbc-releases/rust-<commit>` に固定し、`~/.local/share/build-cache` から参照します。作業ツリーの変更は稼働版に反映されません。CLI、PATH上のラッパー、自動掃除が同じ版を使います。
+
+- `build-cache doctor` で実行ファイル、CPU上限、sccacheの所属と直近の負荷判定を確認できます。`build-cache jobs` は受付状況、`build-cache stats --since 24h` は実行記録の集計です。
+- このPCの `~/.local/state/build-cache/pressure-mode` は `admission` です。通常2枠、混雑時1枠、深刻なメモリ不足時は新規受付を保留します。処理中のジョブは継続します。CPU上限は合計800%です。
+- `build-cache clean --summary --json` で削除予定を確認できます。定期掃除は既存のユーザータイマーを使います。
+
+## 開発中のRust版を1コマンドだけ試す
+
+検証用スクリプトは呼び出したコマンドとその子だけに開発版のPATHを渡します。初回とソース更新後に `prepare` を実行してください。
+
+```bash
+preview=~/shared-build-cache/scripts/preview.sh
+"$preview" prepare
+"$preview" doctor
+"$preview" -- cargo check --locked
+"$preview" run --kind batch -- npm run build:prod
+"$preview" jobs
+"$preview" stats --since 24h
+```
+
+Rustの稼働版と開発版は設定、待ち行列、キャッシュ、CPU制限用のsliceを共有します。満員・期限切れなどで75が返ったら `build-cache jobs` を確認してください。
+
+- `build_limits.mode=enforce` のとき、検証用スクリプトでは負荷を既定で観測だけにしています。`SBC_PREVIEW_PRESSURE=admission "$preview" -- cargo check` で負荷に応じた新規受付の縮小・保留を試せます。実行中の処理は止めません。
+- Python版で制限も外れる `BUILD_CACHE_BYPASS=1` は、Rust版ではキャッシュ環境変数の上書きだけを止めます。負荷制限の解除は `BUILD_CACHE_LIMITS=off` です。
+- `sccache-outside` は既存サーバーがCPU制限の外にいるという警告です。プレビューはサーバーを再起動しません。
+
+このPCで `bash scripts/bench.sh --queue` を実行したところ、32件を10秒待たせた間のCPU時間の増加は計測分解能未満、合計PSSは約11.2MiB、FDは合計225本でした。先行処理に終了を指示してから次の短い処理が完了するまでのp95は7.8msでした。
+
+### Rust版の導入試験と復旧
+
+一時HOMEでの導入試験には、リポジトリ直下の `target/debug/build-cache` を使います。`install` は事前確認、`install --apply` は設定の反映です。Goの一時ディレクトリは導入時に作成し、消えていればGoの実行時に再作成します。
+
+- 途中で強制終了した場合は、同じHOMEで `target/debug/build-cache install --recover` を実行します。設定とリンクを導入前に戻します。中断後に編集されたファイルは保持され、競合が残る間は再導入を止めます。
+- `~/.config/build-cache/pending-install.json` には復旧に必要な設定内容が含まれます。共有や手動削除は避けてください。復旧後もバックアップと作成済みの世代ディレクトリは残ります。
+- 既存のsystemdユニットが生成内容と異なる場合は導入を中止します。保存先変更時には、SBCが追加した記録がある書き込み先だけをCodexの許可リストから外します。
+
+---
+
+## 旧Python版の運用資料（切り戻し時のみ）
+
+以下は旧版の仕様です。Rust稼働中は旧版の導入手順を実行しないでください。
 
 ## リポジトリ管理と再導入手順
 
 本構成は全 OS 向けの汎用インストーラーではなく、Ubuntu x86_64、Bash、user systemd、Python 3.11+、既存の Codex（`~/.codex/config.toml`）や Claude（`~/.claude/settings.json`）、uv を前提とした当 PC 向けの設定です。
 
-実装コードは GitHub のプライベートリポジトリ `watabegg/shared-build-cache`（ローカル配置: `~/shared-build-cache`）で管理し、従来の `~/.local/share/build-cache` はこのチェックアウト先へのシンボリックリンクとして既存の実行パスを維持します。リポジトリでは `README`、`manager.py`、`launcher.py`、`process_runner.py`、`tool_resolution.py`、テストファイル（`test_*.py`）、`install.py`、`bootstrap.py`、`config.example.json`、`.gitignore` を追跡します。`bin/`、`wrappers/`、キャッシュ本体、認証情報、実設定バックアップ、作業用原稿、および `.env` や `.env.*` ファイルは Git 対象外として除外しています（インストーラーによるラッパー生成や設定バックアップの書き込みなど、実行時の必要な配置は行われます）。なお、`.env` および `.env.*` ファイルは読み書き・編集の対象としません。
+実装コードは GitHub のプライベートリポジトリ `watabegg/shared-build-cache`（ローカル配置: `~/shared-build-cache`）で管理し、検証中は `~/.local/share/build-cache` を `~/.local/share/sbc-releases/<commit>` 内のPython版に固定します。リポジトリでは `README`、`manager.py`、`launcher.py`、`process_runner.py`、`tool_resolution.py`、テストファイル（`test_*.py`）、`install.py`、`bootstrap.py`、`config.example.json`、`.gitignore` を追跡します。`bin/`、`wrappers/`、キャッシュ本体、認証情報、実設定バックアップ、作業用原稿、および `.env` や `.env.*` ファイルは Git 対象外として除外しています（インストーラーによるラッパー生成や設定バックアップの書き込みなど、実行時の必要な配置は行われます）。なお、`.env` および `.env.*` ファイルは読み書き・編集の対象としません。
 
-コードは `~/.local/share/build-cache` からリンクされた `~/shared-build-cache` に配置されています。
+作業用の `~/shared-build-cache` を編集しても、固定した稼働版には反映されません。
 
 - **新規取得とセットアップ**:
   `gh repo clone watabegg/shared-build-cache ~/shared-build-cache; cd ~/shared-build-cache; python3 bootstrap.py`
