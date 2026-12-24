@@ -377,7 +377,8 @@ class LauncherTests(CacheFixture):
                              environment={"npm_config_cache": str(self.root / "node/npm")})
         config.tools["npx"] = "node"
 
-        def probe(executable, name, args, env, *, lock_fd):
+        def probe(executable, name, args, env, *, lock_fd, ticket=None):
+            self.assertIsNone(ticket)
             self.assertEqual(env["npm_config_cache"], str(self.root / "node" / expected))
             self.assertIsNone(manager._family_lock(config, locked, fcntl.LOCK_EX, nonblocking=True))
             other = "node" if locked == "npx-mcp" else "npx-mcp"

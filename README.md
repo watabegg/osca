@@ -77,3 +77,33 @@ Bash（`.bashrc` / `.profile` / `BASH_ENV`）、Codex（`shell_environment_polic
 - https://doc.rust-lang.org/cargo/reference/build-cache.html
 - https://github.com/mozilla/sccache/blob/main/docs/Rust.md
 - https://docs.astral.sh/uv/concepts/cache/
+
+## ビルドの負荷制御
+
+`build-cache jobs` で実行中・待機中のビルド、CPU上限、sccacheの所属を確認できます。`build-cache jobs --json` も利用できます。PIDはランチャーのものです。コマンドの引数や作業場所は保存しません。
+
+`~/.config/build-cache/config.json` の `build_limits` は省略時に無効です。既存の設定に追加する例を示します。
+
+```json
+"build_limits": {
+  "mode": "observe", "slots": 2, "wait_seconds": 300,
+  "cargo_jobs": 4, "test_threads": 4, "go_procs": 2, "cpu_percent": 800
+}
+```
+
+1. `observe` では対象コマンドだけを標準エラーに出力します。通常使う端末で、対象のコマンドと常駐スクリプトを確認します。
+2. `python3 -B install.py --slice-only` でユーザー用の `sbcbuild.slice` を反映します。既存の同名ファイルが管理外なら停止します。CPU上限の変更時にも実行します。
+3. ビルドが終了してから `enforce` に変更します。次回起動から有効です。既に動いている処理はそのまま続きます。sccacheが `outside` の場合は既存サーバーの利用終了を待ちます。サーバー終了後、管理下のCargoが最初に起動すると同じsliceを継承します。通常の掃除の際にもRust利用中の排他制御を維持します。
+4. 切り戻しは `off` に変更します。個別に外す場合は `BUILD_CACHE_LIMITS=off` で実行します。既に所属するsliceの制限と通常のキャッシュ保護は残ります。専用unitを削除する場合は待機・実行中の処理とsccacheの終了後にバックアップから復元し、`systemctl --user daemon-reload` を実行します。旧コードへ戻す前に設定キーも削除します。
+
+| PATH上のコマンド | 枠を使用する操作 |
+| --- | --- |
+| cargo | build、test、check（b、t、cも可）、clippy、bench、install |
+| go / golangci-lint | build、test、install、vet / run |
+| npm / pnpm | ci、install、i、test、t、runまたはrun-script経由のbuild、test、lint、typecheck、pnpmの同名短縮形 |
+
+枠は全言語で共有します。待ち時間を超えると終了75、待機中のCtrl-Cは130です。親が枠を持つ間、子のラッパーは同じ枠を使います。CargoとGoの並列度は明示した環境変数を優先します。Goの既存の `agent-go-build` のロック待ちは別に発生します。Nodeのworker数はスクリプト次第です。
+
+未知のコマンド、明示的なwatch、dev、start、npxは枠を取りません。ただし `npm test` の中で自動的にwatchが始まる場合は枠を使用し続けます。管理外からの絶対パス起動や外部のデーモンは制御できません。ユーザーのsystemdに接続できない場合は警告を出し、キューと並列度の設定だけで続行します。CPUQuotaは全員のCPU時間に対する上限であり、メモリや瞬間的なCPU使用率を制限しません。
+
+`SBC_LIVE=1 python3 -B -m unittest -q test_build_live` は一時sliceのCPU使用量を測ります。専用unit反映後は `SBC_TEST_INSTALLED=1 python3 -B -m unittest -q test_build_integration` でダミーの3言語ツールを動かし、実際の所属とキューを検証できます。

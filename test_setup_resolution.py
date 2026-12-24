@@ -223,6 +223,9 @@ class SetupTests(unittest.TestCase):
         self.runtime.mkdir()
         for name in (
             "manager.py",
+            "build_policy.py",
+            "build_queue.py",
+            "build_scope.py",
             "launcher.py",
             "process_runner.py",
             "tool_resolution.py",

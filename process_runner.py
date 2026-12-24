@@ -31,7 +31,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 
 _FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
@@ -566,11 +566,16 @@ def run(
     executable: str | None = None,
     env: dict[str, str] | None = None,
     pass_fds: tuple[int, ...] = (),
+    lease_fds: tuple[int, ...] = (),
+    before_exec: Callable[[int], None] | None = None,
     timeout: float | None = None,
     capture_output: bool = False,
     text: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run *args* in an owned process group and supervise it through exit.
+
+    lease_fds stay with the guardian and never reach the tool. before_exec
+    runs in the supervisor after registration, while the child is gated.
 
     The function intentionally accepts the same narrow options needed by the
     cache manager and PATH wrappers.  ``executable`` is passed separately to
@@ -678,8 +683,8 @@ def run(
         if caught_signal:
             return subprocess.CompletedProcess(args, -caught_signal[0])
 
-        if pass_fds:
-            guardian, guardian_control_write, guardian_ack_read = _start_guardian(pass_fds)
+        if pass_fds or lease_fds or before_exec:
+            guardian, guardian_control_write, guardian_ack_read = _start_guardian(pass_fds + lease_fds)
             if caught_signal:
                 return subprocess.CompletedProcess(args, -caught_signal[0])
             child, config_write, gate_write, exec_status_read = _spawn_gated_child(
@@ -730,6 +735,8 @@ def run(
                 else:
                     raise RuntimeError("process lease guardian rejected the child process group")
 
+        if before_exec and not caught_signal and not timed_out:
+            before_exec(pgid)
         if config_write >= 0:
             if not caught_signal and not timed_out:
                 payload = json.dumps(

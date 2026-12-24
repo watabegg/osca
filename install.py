@@ -719,6 +719,24 @@ def _config_environment(config: manager.Config) -> dict[str, str]:
     return env
 
 
+def slice_unit(home, limits):
+    path = home / ".config/systemd/user/sbcbuild.slice"
+    marker = "# Managed by shared-build-cache\n"
+    if path.is_symlink() or (path.exists() and not path.read_text().startswith(marker)):
+        raise ValueError("existing unrelated sbcbuild.slice")
+    return path, marker + f"[Slice]\nCPUQuota={limits.cpu_percent}%\n", 0o644
+
+
+def install_slice(config, home):
+    path, content, mode = slice_unit(home, config.build_limits)
+    backup = _new_backup_dir(config.state_dir)
+    manifest = {}
+    _save(path, content, backup_dir=backup, manifest=manifest, mode=mode)
+    _write_backup_manifest(backup, manifest)
+    _run_systemctl("daemon-reload")
+    return backup
+
+
 def install(
     *,
     config_path: Path | str | None = None,
@@ -937,6 +955,9 @@ WantedBy=timers.target
         (agents_path, _marked_block_text(_read_text(agents_path), rules), None),
     ]
 
+    if config.build_limits.mode == "enforce":
+        plan.append(slice_unit(home, config.build_limits))
+
     backup_dir = _new_backup_dir(config.state_dir)
     manifest: dict[str, str | None] = {}
     _record_backup(
@@ -994,7 +1015,11 @@ WantedBy=timers.target
 
 
 def main() -> int:
-    backup = install()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--slice-only", action="store_true")
+    args = parser.parse_args()
+    backup = install_slice(manager.load_config(), Path.home()) if args.slice_only else install()
     print("Installed cache policy. Backups:", backup)
     return 0
 

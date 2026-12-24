@@ -12,6 +12,9 @@ from pathlib import Path
 # Wrapper symlinks live in a different directory from launcher.py.
 sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
 import manager
+import build_policy
+import build_queue
+import build_scope
 from process_runner import run
 from tool_resolution import resolve_tool, ToolResolutionError
 from install import managed_environment_keys
@@ -56,11 +59,13 @@ def _signal_exit_code(code: int) -> int:
 
 
 def _run_child(executable: str, tool_name: str, argv: list[str], env: dict[str, str],
-               *, lock_fd: int | None = None) -> int:
+               *, lock_fd: int | None = None, ticket=None) -> int:
     env = dict(env)
     env[DEPTH_ENV] = str(int(env.get(DEPTH_ENV, "0")) + 1)
     try:
         result = run([tool_name, *argv], executable=executable, env=env,
+                     before_exec=(lambda pid: build_scope.prepare(pid, ticket, ticket.cpu_percent)) if ticket else None,
+                     lease_fds=() if ticket is None else (ticket.fd,),
                      pass_fds=() if lock_fd is None else (lock_fd,))
         return _signal_exit_code(result.returncode)
     except OSError as exc:
@@ -118,7 +123,15 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
                 break
     lock_fd = -1
     code = 1
+    ticket = None
+    mode = config.build_limits.mode
+    command = build_policy.classify(tool_name, argv) if mode != "off" else None
+    limited = command and mode == "enforce" and env_source.get("BUILD_CACHE_LIMITS") != "off"
     try:
+        if command and mode == "observe":
+            print(f"build-cache: observed {tool_name} {command}", file=sys.stderr)
+        if limited:
+            ticket = build_queue.acquire(config, tool_name, command, env_source.get(build_queue.TOKEN))
         lock_fd = _lock_shared(config, family)
         _touch_markers(config, family)
         child_env = dict(env_source)
@@ -136,7 +149,18 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
                 child_env[protected] = env_source[protected]
             else:
                 child_env.pop(protected, None)
-        code = _run_child(executable, tool_name, argv, child_env, lock_fd=lock_fd)
+        if limited:
+            build_policy.tune(tool_name, child_env, config.build_limits)
+            if family == "rust" and build_scope.server_state(child_env) == "outside":
+                print("build-cache: sccache server outside CPU quota", file=sys.stderr)
+            if ticket:
+                child_env[build_queue.TOKEN] = ticket.key
+        code = _run_child(executable, tool_name, argv, child_env, lock_fd=lock_fd, ticket=ticket)
+    except TimeoutError as exc:
+        print(f"build-cache launcher: {exc}", file=sys.stderr)
+        return 75
+    except KeyboardInterrupt:
+        return 130
     except (OSError, RuntimeError) as exc:
         print(f"build-cache launcher: {exc}", file=sys.stderr)
     finally:
@@ -148,6 +172,8 @@ def launch(tool_name: str, argv: list[str], *, config_path: Path | str = DEFAULT
             # Closing our lease does not unlock a descriptor inherited by a
             # still-running child if this launcher was forcibly terminated.
             os.close(lock_fd)
+        if ticket:
+            ticket.close()
     return code
 
 

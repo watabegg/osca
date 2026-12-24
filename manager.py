@@ -20,6 +20,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from build_policy import Limits
+
 
 DEFAULT_CONFIG = Path.home() / ".config/build-cache/config.json"
 GO_CACHE_FILE = re.compile(r"^[0-9a-fA-F]{64}-[ad]$")
@@ -61,6 +63,7 @@ class Config:
     entries: list[Entry]
     real_sccache: Path
     real_uv: Path
+    build_limits: Limits = Limits()
 
 
 @dataclass
@@ -104,7 +107,7 @@ def load_config(path: Path | str = DEFAULT_CONFIG, *, data: dict[str, Any] | Non
         raise ConfigError("config must be a JSON object")
     unknown = set(raw) - {"root", "state_dir", "bin_dir", "real_sccache", "real_uv",
                           "retention_days", "max_bytes", "min_age_hours", "environment",
-                          "tools", "entries", "low_space_threshold_bytes"}
+                          "tools", "entries", "low_space_threshold_bytes", "build_limits"}
     if unknown:
         raise ConfigError(f"unknown config keys: {', '.join(sorted(unknown))}")
 
@@ -209,7 +212,12 @@ def load_config(path: Path | str = DEFAULT_CONFIG, *, data: dict[str, Any] | Non
             if protected_path.resolve().is_relative_to(target):
                 raise ConfigError(f"entry {entry.name} overlaps {key}")
 
+    try:
+        limits = Limits.parse(raw.get("build_limits", {}))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     return Config(
+        build_limits=limits,
         path=path, root=root, state_dir=state_dir, bin_dir=bin_dir,
         retention_days=float(number("retention_days")),
         max_bytes=int(number("max_bytes", integer=True)),
@@ -634,17 +642,23 @@ def _native_clean(config: Config, unit: Unit, *, directory_fd: int | None = None
             detail = (result.stderr or result.stdout).strip()
             raise RuntimeError(f"uv cache clean failed ({result.returncode}): {detail}")
     elif unit.entry.stop_sccache:
-        result = run([str(config.real_sccache), "--stop-server"], env=env,
-                     text=True, capture_output=True, pass_fds=inherited, timeout=NATIVE_TIMEOUT)
-        if result.returncode < 0:
-            raise CleanupCancelled(-result.returncode)
-        if result.returncode:
-            detail = f"{result.stdout}\n{result.stderr}".lower()
-            not_running = ("not running" in detail or
-                           ("couldn't connect to server" in detail and "connection refused" in detail))
-            if not not_running:
-                message = (result.stderr or result.stdout).strip()
-                raise RuntimeError(f"sccache --stop-server failed ({result.returncode}): {message}")
+        stop_sccache(config, env, inherited)
+
+
+def stop_sccache(config, env, inherited):
+    """Caller holds the exclusive Rust family lock during cleanup or migration."""
+    from process_runner import run
+    result = run([str(config.real_sccache), "--stop-server"], env=env,
+                 text=True, capture_output=True, pass_fds=inherited, timeout=NATIVE_TIMEOUT)
+    if result.returncode < 0:
+        raise CleanupCancelled(-result.returncode)
+    if result.returncode:
+        detail = f"{result.stdout}\n{result.stderr}".lower()
+        not_running = ("not running" in detail or
+                       ("couldn't connect to server" in detail and "connection refused" in detail))
+        if not not_running:
+            message = (result.stderr or result.stdout).strip()
+            raise RuntimeError(f"sccache --stop-server failed ({result.returncode}): {message}")
 
 
 class CleanupCancelled(BaseException):
@@ -1030,6 +1044,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="config JSON path")
     sub = parser.add_subparsers(dest="command", required=True)
+    jobs_parser = sub.add_parser("jobs", help="show build slots and CPU quota")
+    jobs_parser.add_argument("--json", action="store_true")
     status_parser = sub.add_parser("status", help="show managed cache usage")
     status_parser.add_argument("--json", action="store_true")
     clean_parser = sub.add_parser("clean", help="plan cache cleanup (dry-run by default)")
@@ -1039,9 +1055,17 @@ def main(argv: list[str] | None = None) -> int:
     clean_parser.add_argument("--summary", action="store_true", help="omit individual file paths")
     clean_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
-    mode = "status" if args.command == "status" else ("apply" if args.apply else "dry-run")
+    mode = args.command if args.command in ("status", "jobs") else ("apply" if args.apply else "dry-run")
     try:
         config = load_config(args.config)
+        if args.command == "jobs":
+            from build_queue import snapshot, display
+            data = snapshot(config)
+            if args.json:
+                print(json.dumps(data))
+            else:
+                display(data)
+            return 0
         if args.command == "clean" and args.wait_for_go:
             _wait_for_go(config, args.wait_for_go)
         result, code = status(config) if args.command == "status" else clean(config, apply=args.apply)

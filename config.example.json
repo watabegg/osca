@@ -1,4 +1,5 @@
 {
+  "build_limits": {"mode": "off", "slots": 2, "wait_seconds": 300, "cargo_jobs": 4, "test_threads": 4, "go_procs": 2, "cpu_percent": 800},
   "root": "/home/watabegg/.cache/build-cache",
   "state_dir": "/home/watabegg/.local/state/build-cache",
   "bin_dir": "/home/watabegg/.local/share/build-cache/wrappers",
