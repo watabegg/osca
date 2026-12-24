@@ -90,14 +90,24 @@ fn wait_with(group: i32, birth: u64, open_pid: impl Fn(i32) -> io::Result<RawFd>
     }
 }
 pub fn start(group: i32, keep: &[RawFd]) -> Result<(i32, std::os::unix::net::UnixStream)> {
-    // Probe before forking. An unsupported or denied close_range could leave
-    // the guardian holding its own control socket open forever.
-    if unsafe { close_range(u32::MAX, u32::MAX, 0) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
     let birth = stat(group)?.2;
     let (a, b) = std::os::unix::net::UnixStream::pair()?;
     use std::os::fd::AsRawFd;
+    let mut fds = keep.to_vec();
+    fds.push(b.as_raw_fd());
+    fds.sort_unstable();
+    // Older kernels and some containers lack close_range. This process is
+    // single-threaded, so snapshot open descriptors immediately before fork.
+    let mut individual = Vec::new();
+    let ranges = unsafe { syscall(SYS_close_range, u32::MAX, u32::MAX, 0) } == 0;
+    if !ranges {
+        for entry in fs::read_dir("/proc/self/fd")? {
+            let fd = entry?.file_name().to_string_lossy().parse::<RawFd>()?;
+            if !fds.contains(&fd) {
+                individual.push(fd);
+            }
+        }
+    }
     let child = unsafe { fork() };
     if child < 0 {
         return Err(io::Error::last_os_error().into());
@@ -106,20 +116,25 @@ pub fn start(group: i32, keep: &[RawFd]) -> Result<(i32, std::os::unix::net::Uni
         unsafe {
             setsid();
         }
-        let mut fds = keep.to_vec();
-        fds.push(b.as_raw_fd());
-        fds.sort_unstable();
-        let mut from = 0;
-        for fd in fds {
-            if fd > from {
+        if ranges {
+            let mut from = 0;
+            for fd in fds {
+                if fd > from {
+                    unsafe {
+                        syscall(SYS_close_range, from as u32, fd as u32 - 1, 0);
+                    }
+                }
+                from = fd + 1;
+            }
+            unsafe {
+                syscall(SYS_close_range, from as u32, u32::MAX, 0);
+            }
+        } else {
+            for fd in individual {
                 unsafe {
-                    close_range(from as u32, fd as u32 - 1, 0);
+                    close(fd);
                 }
             }
-            from = fd + 1;
-        }
-        unsafe {
-            close_range(from as u32, u32::MAX, 0);
         }
         let mut byte = 0u8;
         let result = unsafe { read(b.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
@@ -138,7 +153,7 @@ mod tests {
     #[test]
     fn unavailable_pidfd_still_waits_for_exit() {
         for errno in [ENOSYS, EPERM] {
-            let mut child = Command::new("/bin/sleep")
+            let mut child = Command::new("sleep")
                 .arg("5")
                 .process_group(0)
                 .spawn()

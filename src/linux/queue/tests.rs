@@ -1,5 +1,5 @@
 use super::*;
-use crate::pressure::{self, Sample};
+use crate::linux::pressure::{self, Sample};
 use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
     mpsc,
@@ -8,11 +8,13 @@ use std::sync::{
 #[test]
 fn pressure_controls_live_fifo() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c: Config = serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+    let mut c: Config = serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
     c.state_dir = dir.path().into();
     c.build_limits.wait_seconds = 10;
-    let input: Vec<Option<Sample>> =
-        serde_json::from_str(include_str!("../../tests/fixtures/pressure/recovery.json")).unwrap();
+    let input: Vec<Option<Sample>> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/pressure/recovery.json"
+    ))
+    .unwrap();
     let phase = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel();
     let acquire = |name: &str| {

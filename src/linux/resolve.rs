@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::linux::config::Config;
 use anyhow::{bail, ensure, Result};
 use std::{
     env,
@@ -47,7 +47,7 @@ pub fn find(c: &Config, name: &str, depth: u32) -> Result<PathBuf> {
                     && d.join(name).canonicalize().map_or(true, |p| p != me)
             }))?;
             let query = |args: &[&str]| {
-                Command::new("/usr/bin/timeout")
+                Command::new(super::host::utility("timeout")?)
                     .args(["-k", "1", "10"])
                     .arg(&real)
                     .args(args)

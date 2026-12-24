@@ -7,45 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize, Serialize, Clone)]
-#[serde(default, deny_unknown_fields)]
-pub struct Limits {
-    pub mode: String,
-    pub slots: usize,
-    pub wait_seconds: u64,
-    pub cargo_jobs: u32,
-    pub test_threads: u32,
-    pub go_procs: u32,
-    pub cpu_percent: u32,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            mode: "off".into(),
-            slots: 2,
-            wait_seconds: 300,
-            cargo_jobs: 4,
-            test_threads: 4,
-            go_procs: 2,
-            cpu_percent: 800,
-        }
-    }
-}
-fn one() -> usize {
-    1
-}
-#[derive(Deserialize, Serialize, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    pub name: String,
-    pub relative: PathBuf,
-    pub family: String,
-    pub kind: String,
-    #[serde(default)]
-    pub stop_sccache: bool,
-    #[serde(default = "one")]
-    pub depth: usize,
-}
+pub use sbc_core::limits::{Entry, Limits};
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -144,17 +106,7 @@ impl Config {
         Ok(c)
     }
     pub fn validate(&self, path: &Path) -> Result<()> {
-        let l = &self.build_limits;
-        ensure!(
-            matches!(l.mode.as_str(), "off" | "observe" | "enforce")
-                && (1..=64).contains(&l.slots)
-                && (1..=86400).contains(&l.wait_seconds)
-                && (1..=102400).contains(&l.cpu_percent)
-                && [l.cargo_jobs, l.test_threads, l.go_procs]
-                    .iter()
-                    .all(|v| (1..=1024).contains(v)),
-            "invalid build limits"
-        );
+        self.build_limits.validate()?;
         ensure!(
             self.min_age_hours >= 0. && self.retention_days >= 0.,
             "negative retention"

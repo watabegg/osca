@@ -1,6 +1,6 @@
 //! A FIFO has one writer owner (plus its guardian) and no payload. Its last
 //! writer disappearing wakes the next waiter, even when the owner was killed.
-use crate::{
+use crate::linux::{
     config::{self, Config},
     runner::{cancel, Signals},
 };
@@ -47,6 +47,25 @@ pub struct Lease {
     pub path: PathBuf,
     pub job: Job,
 }
+fn create_fifo(path: &Path) -> io::Result<File> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path);
+    if fd.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    fd
+}
+pub fn probe(root: &Path) -> bool {
+    let p = root.join(format!(".probe-{}-{}", std::process::id(), clock_id()));
+    create_fifo(&p).is_ok() && fs::remove_file(p).is_ok()
+}
 impl Lease {
     pub fn key(&self) -> String {
         self.path
@@ -64,15 +83,7 @@ impl Lease {
     fn new(root: &Path, kind: &str, job: Job) -> Result<Self> {
         let key = format!("{kind}-{:020}-{:010}", clock_id(), std::process::id());
         let path = root.join(key);
-        let c = CString::new(path.as_os_str().as_bytes())?;
-        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let fd = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(&path)?;
+        let fd = create_fifo(&path)?;
         let t = Self { fd, path, job };
         t.save()?;
         Ok(t)
@@ -181,7 +192,7 @@ pub fn enter(
     batch: bool,
     sig: &Signals,
 ) -> Result<Decision> {
-    enter_with(c, tool, command, batch, sig, crate::pressure::sample)
+    enter_with(c, tool, command, batch, sig, crate::linux::pressure::sample)
 }
 
 fn enter_with(
@@ -190,11 +201,11 @@ fn enter_with(
     command: &str,
     batch: bool,
     sig: &Signals,
-    mut sample: impl FnMut(&Config, &Path) -> Result<crate::pressure::Level>,
+    mut sample: impl FnMut(&Config, &Path) -> Result<crate::linux::pressure::Level>,
 ) -> Result<Decision> {
     let root = root(c);
     let mut ticket = None::<Lease>;
-    crate::pressure::mode(c)?;
+    crate::linux::pressure::mode(c)?;
     let queued = now();
     let deadline = queued + c.build_limits.wait_seconds * 1000;
     let mut job = Job {
@@ -223,7 +234,7 @@ fn enter_with(
                 j.key == parent
                     && j.job.started.is_some()
                     && !j.key.starts_with("p-")
-                    && (j.job.scope != "ok" || crate::scope::inside(std::process::id()))
+                    && (j.job.scope != "ok" || crate::linux::scope::inside(std::process::id()))
             }) {
                 return Ok(Decision::Go(Box::new(Admission {
                     inherited: Some(
@@ -260,7 +271,7 @@ fn enter_with(
             .iter()
             .filter(|a| a.key.starts_with("p-"))
             .collect::<Vec<_>>();
-        use crate::pressure::Level;
+        use crate::linux::pressure::Level;
         let level = if !batch || before.is_empty() {
             sample(c, &root).unwrap_or_else(|e| {
                 eprintln!("build-cache: pressure unavailable: {e}");
@@ -269,29 +280,33 @@ fn enter_with(
         } else {
             Level::Normal
         };
-        let slots = level.slots(c.build_limits.slots);
-        let capacity = if level == Level::Normal { 4 } else { 1 };
-        let can_start = level != Level::Hold
-            && prep.len() < capacity
-            && (!batch || (before.is_empty() && running.len() < slots));
-        if !batch && (!can_start || jobs.iter().filter(|a| a.key.starts_with("u-")).count() >= 16) {
-            return Ok(busy("startup limit"));
-        }
-        if can_start {
-            job.started = Some(now());
-            let lease = Lease::new(&root, if batch { "b" } else { "u" }, job.clone())?;
-            let preparing = Lease::new(&root, "p", job)?;
-            if let Some(t) = ticket {
-                t.retire()
+        use sbc_core::admission::{Action, Demand};
+        let demand = Demand {
+            batch,
+            ahead: before.len(),
+            running: running.len(),
+            preparing: prep.len(),
+            other: jobs.iter().filter(|a| a.key.starts_with("u-")).count(),
+        };
+        match demand.action(level, c.build_limits.slots) {
+            Action::Reject => return Ok(busy("startup limit")),
+            Action::Wait => (),
+            Action::Start => {
+                job.started = Some(now());
+                let lease = Lease::new(&root, if batch { "b" } else { "u" }, job.clone())?;
+                let preparing = Lease::new(&root, "p", job)?;
+                if let Some(t) = ticket {
+                    t.retire()
+                }
+                return Ok(Decision::Go(Box::new(Admission {
+                    inherited: None,
+                    lease: Some(lease),
+                    preparing: Some(preparing),
+                })));
             }
-            return Ok(Decision::Go(Box::new(Admission {
-                inherited: None,
-                lease: Some(lease),
-                preparing: Some(preparing),
-            })));
         }
         if ticket.is_none() {
-            if waiting.len() >= 32 {
+            if waiting.len() >= sbc_core::admission::MAX_WAITING {
                 return Ok(busy("queue full"));
             }
             ticket = Some(Lease::new(&root, "q", job.clone())?);

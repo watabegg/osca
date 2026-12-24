@@ -72,3 +72,36 @@ fn unknown() {
         assert!(String::from_utf8_lossy(&o.stderr).contains("scope-unavailable"));
     }
 }
+
+#[test]
+fn doctor_without_user_bus() {
+    let f = Fixture::new();
+    let out = f
+        .cmd("cli")
+        .args(["doctor", "--json"])
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let caps = &report["capabilities"];
+    assert_eq!(caps["queue"], true);
+    assert_eq!(caps["systemd_user"], false);
+    assert!(caps["cgroup_v2"].is_boolean());
+    assert!(caps["pressure"].is_boolean());
+    assert!(caps["slice_quota_matches"].is_boolean());
+    if caps["inside_build_slice"] == false {
+        assert!(report["degraded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "scope-unavailable"));
+    }
+    assert!(!std::fs::read_dir(f.path("state/admission-v2"))
+        .unwrap()
+        .any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".probe-")));
+}

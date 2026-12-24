@@ -1,3 +1,6 @@
+pub use super::cgroup::inside;
+use super::cgroup::SLICE;
+use super::{cgroup, host};
 use std::{
     fs,
     path::PathBuf,
@@ -5,41 +8,53 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
-pub const SLICE: &str = "sbcbuild.slice";
-pub fn base() -> PathBuf {
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!(
-        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{SLICE}"
-    ))
+
+pub fn manager() -> Option<String> {
+    let out = Command::new(host::utility("busctl").ok()?)
+        .args([
+            "--timeout=2s",
+            "--user",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1/unit/_2d_2eslice",
+            "org.freedesktop.systemd1.Slice",
+            "ControlGroup",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let value = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .trim()
+        .strip_prefix("s ")?;
+    serde_json::from_str::<String>(value)
+        .ok()
+        .filter(|s| s.starts_with('/'))
 }
-pub fn inside(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|s| {
-        s.lines().any(|l| {
-            l.strip_prefix("0::")
-                .is_some_and(|g| PathBuf::from(format!("/sys/fs/cgroup{g}")).starts_with(base()))
-        })
-    })
-}
-pub fn quota() -> Option<String> {
-    Some(
-        fs::read_to_string(base().join("cpu.max"))
-            .ok()?
-            .trim()
-            .to_string(),
-    )
-}
-pub fn matches(percent: u32) -> bool {
-    let Some(v) = quota() else { return false };
-    let nums: Vec<u64> = v
-        .split_whitespace()
-        .filter_map(|n| n.parse().ok())
-        .collect();
-    nums.len() == 2 && nums[0] * 100 == nums[1] * u64::from(percent)
+pub fn matches(v: &str, percent: u32) -> bool {
+    let mut parts = v.split_whitespace();
+    let (Some(Ok(quota)), Some(Ok(period)), None) = (
+        parts.next().map(str::parse::<u64>),
+        parts.next().map(str::parse::<u64>),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    period != 0 && u128::from(quota) * 100 == u128::from(period) * u128::from(percent)
 }
 pub fn attach(pid: i32, percent: u32) -> &'static str {
     if !inside(pid as u32) {
-        let unit = format!("sbc-{}-{}.scope", pid, crate::queue::now());
-        let ok = Command::new("/usr/bin/busctl")
+        let unit = format!("sbc-{}-{}.scope", pid, crate::linux::queue::now());
+        let Ok(busctl) = host::utility("busctl") else {
+            return "scope-unavailable";
+        };
+        if !cgroup::available() {
+            return "scope-unavailable";
+        }
+        let ok = Command::new(busctl)
             .args([
                 "--timeout=2s",
                 "--user",
@@ -76,7 +91,7 @@ pub fn attach(pid: i32, percent: u32) -> &'static str {
             sleep(Duration::from_millis(10));
         }
     }
-    if matches(percent) {
+    if cgroup::quota_for(pid as u32).is_some_and(|v| matches(&v, percent)) {
         "ok"
     } else {
         "quota-mismatch"

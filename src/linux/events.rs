@@ -1,4 +1,4 @@
-use crate::config::{self, Config};
+use crate::linux::config::{self, Config};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::{
@@ -58,9 +58,7 @@ pub fn record(c: &Config, mut event: Value) -> Result<()> {
 pub fn stats(c: &Config, hours: u64) -> Result<Value> {
     let now = epoch();
     let start = now.saturating_sub(hours * 3600);
-    let mut waits = vec![];
-    let (mut failed, mut rejected, mut exceptions, mut malformed, mut total, mut queued) =
-        (0, 0, 0, 0, 0, 0);
+    let mut stats = sbc_core::stats::Stats::default();
     for day in start / 86400..=now / 86400 {
         let p = c.state_dir.join(format!("events/{day}.jsonl"));
         if !p.try_exists()? {
@@ -68,38 +66,8 @@ pub fn stats(c: &Config, hours: u64) -> Result<Value> {
         }
         let file = config::file(&p)?;
         for line in BufReader::new(file).lines() {
-            let Ok(v) = serde_json::from_str::<Value>(&line?) else {
-                malformed += 1;
-                continue;
-            };
-            if v["time"].as_u64().unwrap_or(0) < start {
-                continue;
-            }
-            total += 1;
-            if v["code"] != 0 {
-                failed += 1
-            }
-            if v["rejected"] == true {
-                rejected += 1
-            }
-            if v["cache_bypass"] == true || v["limits_off"] == true {
-                exceptions += 1
-            }
-            if let Some(ms) = v["wait_ms"].as_u64() {
-                if ms > 0 {
-                    queued += 1
-                }
-                waits.push(ms);
-            }
+            stats.record(&line?, start);
         }
     }
-    waits.sort_unstable();
-    let percentile = |n: usize| {
-        waits
-            .get((waits.len() * n).div_ceil(100).saturating_sub(1))
-            .copied()
-    };
-    Ok(
-        json!({"hours":hours,"recorded":total,"failed":failed,"rejected":rejected,"exceptions":exceptions,"malformed":malformed,"wait_samples":waits.len(),"positive_wait":queued,"median_ms":percentile(50),"p95_ms":percentile(95),"coverage":"best-effort"}),
-    )
+    Ok(stats.report(hours))
 }

@@ -1,8 +1,8 @@
-use crate::{config::Config, events, queue, scope};
+use crate::linux::{config::Config, events, queue, scope};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::ffi::OsString;
-pub fn jobs(c: &Config) -> Result<Value> {
+fn jobs(c: &Config, doctor: bool) -> Result<Value> {
     let root = queue::root(c);
     let active = {
         let _l = queue::lock(&root)?;
@@ -35,20 +35,69 @@ pub fn jobs(c: &Config) -> Result<Value> {
         }
     }
     let server = scope::server();
+    let local = super::cgroup::quota_for(std::process::id());
+    let manager = if doctor || local.is_none() {
+        scope::manager()
+    } else {
+        None
+    };
+    let quota = local.or_else(|| manager.as_deref().and_then(super::cgroup::manager_quota));
+    let mode = super::pressure::mode(c).unwrap_or_else(|_| "invalid".into());
+    let psi = super::pressure::read().is_some();
     if c.build_limits.mode == "enforce" {
         if matches!(server, "outside" | "unknown") {
             degraded.push(format!("sccache-{server}"))
         }
-        if scope::quota().is_some() && !scope::matches(c.build_limits.cpu_percent) {
-            degraded.push("quota-mismatch".into())
+        if mode == "admission" && !psi {
+            degraded.push("pressure-unavailable".into());
+        }
+        match quota.as_deref() {
+            None => degraded.push("quota-unverified".into()),
+            Some(v) if !scope::matches(v, c.build_limits.cpu_percent) => {
+                degraded.push("quota-mismatch".into())
+            }
+            _ => {}
         }
     }
     let pressure = std::fs::read(root.join("pressure.json"))
         .ok()
         .and_then(|s| serde_json::from_slice::<Value>(&s).ok());
-    Ok(
-        json!({"pressure_mode":crate::pressure::mode(c).unwrap_or_else(|_|"invalid".into()),"last_pressure":pressure,"mode":c.build_limits.mode,"slots":c.build_limits.slots,"running":running,"waiting":waiting,"other":other,"cpu_max":scope::quota(),"cpu_percent":c.build_limits.cpu_percent,"sccache":server,"degraded":degraded}),
-    )
+    let inside = doctor && scope::inside(std::process::id());
+    if doctor
+        && c.build_limits.mode == "enforce"
+        && !inside
+        && manager.is_none()
+        && !degraded.iter().any(|reason| reason == "scope-unavailable")
+    {
+        degraded.push("scope-unavailable".into());
+    }
+    let mut j = json!({
+        "pressure_mode":mode,"last_pressure":pressure,"mode":c.build_limits.mode,
+        "slots":c.build_limits.slots,"running":running,"waiting":waiting,
+        "other":other,"cpu_max":quota,"cpu_percent":c.build_limits.cpu_percent,
+        "sccache":server,"degraded":degraded,
+    });
+    if doctor {
+        let fifo = queue::probe(&root);
+        if !fifo {
+            j["degraded"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("queue-unavailable"));
+        }
+        j["capabilities"] = json!({
+            "platform":"linux",
+            "queue":fifo,
+            "pressure":psi,
+            "cgroup_v2":super::cgroup::available(),
+            "systemd_user":manager.is_some(),
+            "busctl":super::host::utility("busctl").ok(),
+            "timeout":super::host::utility("timeout").ok(),
+            "inside_build_slice":inside,
+            "slice_quota_matches":j["cpu_max"].as_str().is_some_and(|s|scope::matches(s,c.build_limits.cpu_percent)),
+        });
+    }
+    Ok(j)
 }
 pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
     let op = args[0].to_str().unwrap_or("");
@@ -68,7 +117,7 @@ pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
                 _ => anyhow::bail!("invalid {op} argument"),
             }
         }
-        let data = crate::clean::report(c, op, apply, summary, wait)?;
+        let data = crate::linux::clean::report(c, op, apply, summary, wait)?;
         if args.iter().any(|a| a == "--json") {
             println!("{data}")
         } else {
@@ -95,7 +144,7 @@ pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
             events::stats(c, hrs)?
         }
         "jobs" | "doctor" => {
-            let mut j = jobs(c)?;
+            let mut j = jobs(c, op == "doctor")?;
             if op == "doctor" {
                 j["executable"] = json!(std::env::current_exe()?);
                 j["wrappers"] = json!(c.bin_dir);

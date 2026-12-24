@@ -1,6 +1,6 @@
 # shared-build-cache
 
-Ubuntu、Bash、systemd --user、cgroup v2 環境で `cargo`、`go`、`npm` などのビルドを共有キャッシュと同時実行制御付きで動かすラッパー。
+Linux（`/proc` と FIFO・`flock` 対応のローカルファイルシステムが前提）で `cargo`、`go`、`npm` などのビルドを共有キャッシュと同時実行制御付きで動かすラッパー。`systemd` がなくてもキャッシュ共有と枠制御は使え、Windows・macOS は `cargo build --lib` のみ対応する。
 
 ## 日常操作
 
@@ -32,16 +32,21 @@ build-cache run --kind watch -- COMMAND
 
 制限を有効にする一例として、`config.json` で `build_limits.mode` を `enforce` に変更し、`~/.local/state/build-cache/pressure-mode` へ `admission` と1行で書き込む。これにより通常2枠・混雑時1枠・深刻なメモリ不足時は受付保留となり、待ち満員などの場合は終了コード 75 を返す。
 
-また、子プロセスには systemd user scope による CPUQuota 800% が付与されるが、独立して起動済みの `sccache` などは制限対象外となる。scope の付与に失敗し得るため、制限状態は `build-cache doctor --json` の `degraded` で確認する。
+また、systemd ユーザーセッション・`busctl`・cgroup v2 の CPU コントローラが揃うと、子プロセスへ共通 slice 合計の CPUQuota 800% が付与される（独立して起動済みの `sccache` などは対象外）。PSI を読めない場合は通常枠で動き、scope の付与に失敗した場合は CPU 上限未保証のまま続行するため、機能有無と制限状態は `build-cache doctor --json` の `capabilities` と `degraded` で確認する。
 
 ## 初回導入と更新
 
-Rust/Cargo、uv、sccache、対象ツールを `PATH` に用意し、`~/.local/bin` を `PATH` へ追加したうえでプロジェクトルートから実行する。
+Rust/Cargo、uv、sccache、`timeout`（`-k` 対応）、対象ツールを `PATH` に用意し、`~/.local/bin` を `PATH` へ追加したうえでプロジェクトルートからビルドと導入を実行する（Bash 以外のシェルは `~/.local/share/build-cache/wrappers` を `PATH` の先頭へ追加する）。
 
 ```bash
 cargo build --release --locked
 target/release/build-cache install
 target/release/build-cache install --apply
+```
+
+`systemd --user` が使える環境では自動掃除タイマーも有効化する（使えない環境では手動で掃除する）。
+
+```bash
 systemctl --user daemon-reload
 systemctl --user enable --now build-cache-clean.timer
 ```

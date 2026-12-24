@@ -91,3 +91,21 @@ pub fn classify(tool: &str, args: &[OsString]) -> (&'static str, bool) {
         _ => ("other", false),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::classify;
+    #[test]
+    fn tool_options_and_watch() {
+        for (tool, words, expected) in [
+            ("cargo", "+stable --locked test", ("test", true)),
+            ("go", "-C repo test ./...", ("test", true)),
+            ("npm", "--workspace ui run build", ("build", true)),
+            ("pnpm", "run build --watch", ("watch", false)),
+            ("npm", "run build:prod", ("other", false)),
+        ] {
+            let args = words.split_whitespace().map(Into::into).collect::<Vec<_>>();
+            assert_eq!(classify(tool, &args), expected);
+        }
+    }
+}

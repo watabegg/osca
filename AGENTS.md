@@ -1,0 +1,2 @@
+- push 前は原則としてローカルで `./scripts/check.sh` を実行し、成功を確認する。
+- GitHub Actions の Tests はリリース前などの手動検証専用。通常の push・PR では起動しない。

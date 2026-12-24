@@ -1,6 +1,6 @@
 //! Stage a self-contained generation, validate every configuration document
 //! before applying the first edit, then switch a single symlink.
-use crate::{
+use crate::linux::{
     bootstrap,
     config::{self, Config},
 };
@@ -44,7 +44,7 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = parent.join(format!(
         ".sbc-{}-{}",
         std::process::id(),
-        crate::queue::now()
+        crate::linux::queue::now()
     ));
     let mut f = OpenOptions::new()
         .create_new(true)
@@ -399,7 +399,7 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
         ensure!(!cli.exists(), "unmanaged command")
     }
     c.prepare_go_tmp()?;
-    let id = format!("rust-{}-{}", crate::queue::now(), std::process::id());
+    let id = format!("rust-{}-{}", crate::linux::queue::now(), std::process::id());
     let stage = home.join(".local/share/sbc-releases").join(&id);
     let backup = c.state_dir.join("backups").join(&id);
     config::directory(&stage)?;
@@ -589,7 +589,7 @@ impl Change {
                 && (path.starts_with(home) || path.ends_with("managed-environment.json"))
                 && !path
                     .components()
-                    .any(|c| crate::cache::ignored(c.as_os_str())),
+                    .any(|c| crate::linux::cache::ignored(c.as_os_str())),
             "invalid recovery path"
         );
         let now = current(path)?;
@@ -645,7 +645,10 @@ mod tests {
         symlink("old", &live).unwrap();
         fs::write(base.join(".bashrc"), "old").unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "install::tests::killed_publish_is_recoverable"])
+            .args([
+                "--exact",
+                "linux::install::tests::killed_publish_is_recoverable",
+            ])
             .env_clear()
             .env("HOME", base)
             .env("SBC_UNIT_KILL_AFTER_LINK", "1")

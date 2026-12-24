@@ -1,14 +1,4 @@
-#![allow(dead_code)]
-#[path = "../src/config.rs"]
-mod config;
-mod queue {
-    pub fn now() -> u64 {
-        0
-    }
-}
-#[path = "../src/pressure.rs"]
-mod pressure;
-use pressure::{Level::*, *};
+use super::{Level::*, *};
 #[test]
 fn recovery() {
     let x = Sample {
@@ -49,7 +39,7 @@ fn recovery() {
 #[test]
 fn compare_admission_and_fixed() {
     let input: Vec<Option<Sample>> =
-        serde_json::from_str(include_str!("fixtures/pressure/recovery.json")).unwrap();
+        serde_json::from_str(include_str!("../../tests/fixtures/pressure/recovery.json")).unwrap();
     for _ in 0..5 {
         for adaptive in [false, true] {
             let mut previous = Normal;

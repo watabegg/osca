@@ -1,4 +1,4 @@
-use crate::{
+use crate::linux::{
     cache::*,
     config::{self, Config},
     queue,
@@ -67,7 +67,8 @@ fn rename(a: &Path, b: &Path) -> io::Result<()> {
     let a = CString::new(a.as_os_str().as_bytes())?;
     let b = CString::new(b.as_os_str().as_bytes())?;
     if unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             a.as_ptr(),
             libc::AT_FDCWD,
@@ -116,8 +117,8 @@ fn remove(c: &Config, root: &File, u: &Unit, lock: &File) -> Result<bool> {
         let uv = u.entry.kind == "uv";
         if uv || u.entry.stop_sccache {
             let pinned = directory(&item)?;
-            let mut cmd = Command::new("/usr/bin/timeout");
-            cmd.args(["--kill-after=1", "60"]).envs(&c.environment);
+            let mut cmd = Command::new(super::host::utility("timeout")?);
+            cmd.args(["-k", "1", "60"]).envs(&c.environment);
             if uv {
                 cmd.arg(&c.real_uv)
                     .args(["cache", "clean", "--cache-dir"])
@@ -236,30 +237,30 @@ pub fn report(c: &Config, op: &str, apply: bool, summary: bool, wait: u64) -> Re
             }
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
-        let min = c.min_age_hours.max(24.) * 3600.;
+        use sbc_core::retention::{Pass, Retention};
+        let policy = Retention {
+            min_age_hours: c.min_age_hours,
+            retention_days: c.retention_days,
+            max_bytes: c.max_bytes,
+        };
         let mut selected = vec![];
-        for pass in 0..2 {
+        for pass in [Pass::Expired, Pass::OverBudget] {
             for u in &units {
                 let e = u.entry;
                 let age = now - u.snapshot.last;
                 if skipped.contains(&e.family) || u.snapshot.protected {
                     continue;
                 }
-                let expired = age > min && age > c.retention_days * 86400.;
+
                 let pressure = low
                     && e.family == "go"
                     && e.kind == "go"
                     && c.environment
                         .get("GOCACHE")
                         .is_some_and(|s| Path::new(s) == c.root.join(&e.relative));
-                if pass == 0 && !expired
-                    || pass == 1
-                        && (expired
-                            || age <= if pressure { 21600. } else { min }
-                            || total - planned <= c.max_bytes)
-                {
+                let Some(reason) = policy.reason(pass, age, total - planned, pressure) else {
                     continue;
-                }
+                };
                 let mut bytes = 0;
                 for (id, size) in u.snapshot.sizes() {
                     let n = owners.get_mut(&id).unwrap();
@@ -269,7 +270,7 @@ pub fn report(c: &Config, op: &str, apply: bool, summary: bool, wait: u64) -> Re
                     }
                 }
                 planned += bytes;
-                actions.push(json!({"name":e.name,"path":c.root.join(&u.relative),"bytes":bytes,"status":"planned","reason":if expired{"expired"}else if age>min{"cap"}else{"pressure"}}));
+                actions.push(json!({"name":e.name,"path":c.root.join(&u.relative),"bytes":bytes,"status":"planned","reason":reason}));
                 selected.push(u);
             }
         }
