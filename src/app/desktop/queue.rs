@@ -2,6 +2,7 @@
 //! entry is backed by a separate lock, automatically released on process exit.
 //! Block on OS process notifications outside the transaction, not a scan loop.
 use super::{file, Settings};
+use crate::platform::contracts::ResourceController;
 use crate::platform::native;
 use anyhow::{ensure, Context, Result};
 use sbc_core::scheduler::{
@@ -175,7 +176,7 @@ pub fn enter(
             preparing: 0,
         };
         let level = if cfg.adaptive && (ahead == 0 || !batch) {
-            native::pressure(&mut state.cpu).unwrap_or_else(|e| {
+            native::Resources::pressure(&mut state.cpu).unwrap_or_else(|e| {
                 eprintln!("build-cache: pressure unavailable: {e}");
                 Level::Normal
             })

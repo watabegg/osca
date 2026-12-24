@@ -15,11 +15,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 pub const HANDOFF: &str = "SBC_HANDOFF";
-pub trait ProcessTree: Sized {
-    const BACKEND: &'static str;
-    fn attach() -> io::Result<Self>;
-    fn remaining(&self) -> io::Result<Vec<u32>>;
-}
+use crate::platform::contracts::ProcessTree;
 pub fn delegate(owner: &NamedTempFile, wait: u128) -> Result<i32> {
     let mut launcher = Command::new(env::current_exe()?);
     #[cfg(unix)]

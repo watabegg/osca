@@ -1,4 +1,6 @@
 use super::{file, queue, Settings};
+use crate::platform::contracts::Periodic;
+use crate::platform::contracts::ResourceController;
 use crate::{app::events, platform::native};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
@@ -7,9 +9,15 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
     let mut it = args[1..].iter();
     let mut hours = 24;
     let mut compact = false;
+    let mut summary = false;
+    let mut apply = false;
     while let Some(arg) = it.next() {
         if arg == "--json" {
             compact = true;
+        } else if args[0] == "clean" && arg == "--apply" {
+            apply = true;
+        } else if args[0] == "clean" && arg == "--summary" {
+            summary = true;
         } else if args[0] == "stats" && arg == "--since" {
             hours = it
                 .next()
@@ -23,7 +31,7 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
     }
     let data = match args[0].to_str() {
         Some("stats") => events::stats(root, file, hours)?,
-        Some("status") => json!({"cache":root.join("cache"),"config":root,"cleanup":false}),
+        Some("status") => json!({"cache":root.join("cache"),"config":root,"cleanup":true}),
         Some("doctor" | "jobs") => {
             let mut snapshot = queue::snapshot(root)?;
             let jobs = snapshot.jobs;
@@ -34,7 +42,7 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
                 "waiting": jobs.iter().filter(|j|!j.running).collect::<Vec<_>>()
             });
             if args[0] == "doctor" {
-                let pressure = native::pressure(&mut snapshot.cpu);
+                let pressure = native::Resources::pressure(&mut snapshot.cpu);
                 let mut degraded = Vec::new();
                 if cfg.adaptive && pressure.is_err() {
                     degraded.push("pressure-unavailable");
@@ -50,10 +58,12 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
                     "platform":env::consts::OS,
                     "queue":true,
                     "pressure":pressure.is_ok(),
-                    "cpu_backend":native::CPU,
-                    "hard_cap_supported":native::hard_cap_supported(cfg.build_limits.cpu_percent),
-                    "cleanup":false,
-                    "automatic_cleanup":false
+                    "cpu_backend":native::Resources::CPU,
+                    "hard_cap_supported":native::Resources::hard_cap_supported(cfg.build_limits.cpu_percent),
+                    "cleanup":true,
+                    "automatic_cleanup":true,
+                    "scheduler":native::Scheduler::BACKEND,
+                    "schedule_recorded":root.join("schedule.id").is_file()
                 });
                 j["pressure"] = json!(pressure.ok());
                 j["adaptive"] = json!(cfg.adaptive);
@@ -62,7 +72,7 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
             }
             j
         }
-        Some("clean") => bail!("automatic cache deletion is unavailable on this platform"),
+        Some("clean") => super::cleanup::report(root, apply, summary)?,
         _ => bail!("unknown command"),
     };
     println!(

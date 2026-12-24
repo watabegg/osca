@@ -1,3 +1,5 @@
+#[cfg(any(windows, target_os = "macos"))]
+pub mod contracts;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

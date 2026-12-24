@@ -59,6 +59,20 @@ fn worker() {
     }
     assert!(env::var_os("GOCACHE").is_some());
     fs::write(&marker, "started").unwrap();
+    if marker == "middle" {
+        let mut grandchild = Command::new(env::current_exe().unwrap());
+        grandchild
+            .args(["--exact", "worker"])
+            .env("SBC_TEST_MARK", "first");
+        // This fixture deliberately exits before its child.
+        drop(grandchild.spawn().unwrap());
+        wait(|| Path::new("finish-middle").exists());
+        fs::write("middle-done", "").unwrap();
+    }
+    #[cfg(windows)]
+    if marker == "measure" {
+        measure_cpu();
+    }
     if marker == "first" {
         wait(|| Path::new("release").exists());
     }
@@ -199,4 +213,225 @@ fn killed_launcher_keeps_slot() {
     assert!(!d.join("second").exists());
     fs::write(d.join("release"), "").unwrap();
     assert!(next.wait().unwrap().success());
+}
+
+fn expired(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "obsolete").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(10 * 86400);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new()
+                .set_modified(long_ago)
+                .set_accessed(long_ago),
+        )
+        .unwrap();
+}
+fn sweep(d: &Path) -> Value {
+    let out = cli(d)
+        .args(["clean", "--apply", "--summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+#[test]
+fn safe_sweep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let cache = root(d).join("cache");
+    let old = cache.join("go/build/ab/expired");
+    let new = cache.join("go/build/ab/recent");
+    let dep = cache.join("go/mod/source");
+    let linked = cache.join("rust/build/link");
+    expired(&old);
+    fs::write(&new, "keep").unwrap();
+    expired(&dep);
+    fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    fs::hard_link(&dep, &linked).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(cache.join("go/mod"), cache.join("go/build/link")).unwrap();
+    let plan = report(d, "clean");
+    assert_eq!(plan["planned_bytes"], 8, "{plan}");
+    assert!(old.exists());
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(root(d).join("cache.lock"))
+        .unwrap();
+    lock.lock_shared().unwrap();
+    assert_eq!(sweep(d)["busy"], true);
+    drop(lock);
+    assert_eq!(sweep(d)["removed_bytes"], 8);
+    assert!(!old.exists());
+    assert!(new.exists() && dep.exists() && linked.exists());
+}
+#[test]
+fn interrupted_publication() {
+    for published in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let base = root(d);
+        let backup = base.join("bin.previous");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join(".sbc-wrappers"), "install-previous").unwrap();
+        let generation = "install-abcdef";
+        let stage = base.join(if published { "bin" } else { generation });
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join(".sbc-wrappers"), generation).unwrap();
+        fs::write(base.join("config.json"), "manual edit").unwrap();
+        fs::write(
+            base.join("pending-install.json"),
+            json!({"generation":generation,"previous":"install-previous","config":null})
+                .to_string(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(cli(d)
+                .args(["install", "--recover"])
+                .status()
+                .unwrap()
+                .success());
+        }
+        assert_eq!(
+            fs::read_to_string(base.join("bin/.sbc-wrappers")).unwrap(),
+            "install-previous"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("config.json")).unwrap(),
+            "manual edit"
+        );
+    }
+}
+#[cfg(windows)]
+#[test]
+#[ignore = "creates and removes an isolated per-user task"]
+fn temporary_task() {
+    let tmp = tempfile::Builder::new()
+        .prefix("sbc task ")
+        .tempdir()
+        .unwrap();
+    let d = tmp.path();
+    assert!(cli(d)
+        .args(["install", "--apply"])
+        .status()
+        .unwrap()
+        .success());
+    let old = root(d).join("cache/go/build/ab/old");
+    expired(&old);
+    assert!(cli(d)
+        .args(["schedule", "--apply"])
+        .status()
+        .unwrap()
+        .success());
+    let id = fs::read_to_string(root(d).join("schedule.id")).unwrap();
+    let started = Command::new("schtasks.exe")
+        .args(["/Run", "/TN", &id])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(18);
+    while old.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let removed = cli(d).args(["schedule", "--remove"]).status().unwrap();
+    assert!(removed.success(), "remove {id}");
+    assert!(!Command::new("schtasks.exe")
+        .args(["/Query", "/TN", &id])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    println!("test task removed: {id}");
+    assert!(started.unwrap().success());
+    assert!(!old.exists(), "scheduled cleanup did not remove test file");
+}
+
+#[test]
+fn surviving_grandchild_holds_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::create_dir_all(root(d)).unwrap();
+    fs::write(
+        root(d).join("config.json"),
+        json!({"adaptive":false,"build_limits":{"mode":"enforce","slots":1,"wait_seconds":10}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut outer = run(d, "middle")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait(|| d.join("first").exists());
+    let job = &report(d, "jobs")["running"][0];
+    assert_ne!(job["supervision"], "direct-child", "{job}");
+    outer.kill().unwrap();
+    outer.wait().unwrap();
+    fs::write(d.join("finish-middle"), "").unwrap();
+    wait(|| d.join("middle-done").exists());
+    let mut next = run(d, "second").spawn().unwrap();
+    wait(|| {
+        d.join("second").exists() || report(d, "jobs")["waiting"].as_array().unwrap().len() == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!d.join("second").exists());
+    fs::write(d.join("release"), "").unwrap();
+    assert!(next.wait().unwrap().success());
+    assert!(d.join("second").exists());
+}
+
+#[cfg(windows)]
+fn measure_cpu() {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    fn cpu() -> u64 {
+        let mut ts = [FILETIME::default(); 4];
+        assert_ne!(
+            unsafe {
+                GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut ts[0],
+                    &mut ts[1],
+                    &mut ts[2],
+                    &mut ts[3],
+                )
+            },
+            0
+        );
+        ts[2..]
+            .iter()
+            .map(|t| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime))
+            .sum()
+    }
+    let start = Instant::now();
+    let before = cpu();
+    while start.elapsed() < Duration::from_secs(2) {
+        std::hint::spin_loop();
+    }
+    let share = (cpu() - before) as f64 / 10_000_000.0 / start.elapsed().as_secs_f64();
+    fs::write("share", share.to_string()).unwrap();
+}
+#[cfg(windows)]
+#[test]
+#[ignore = "brief single-thread CPU measurement on an idle Windows VM"]
+fn live_quota() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    fs::create_dir_all(root(d)).unwrap();
+    fs::write(
+        root(d).join("config.json"),
+        json!({"adaptive":false,"build_limits":{"mode":"enforce","cpu_percent":25}}).to_string(),
+    )
+    .unwrap();
+    assert!(run(d, "measure").status().unwrap().success());
+    let share: f64 = fs::read_to_string(d.join("share"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    println!("25% CPU quota, measured {:.1}% of one CPU", 100. * share);
+    assert!((0.08..0.48).contains(&share));
 }

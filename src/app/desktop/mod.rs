@@ -1,10 +1,13 @@
 //! Shared CLI for hosts using process-exit notifications and file leases.
+mod cleanup;
 mod install;
 mod launch;
 mod queue;
 mod report;
-pub(crate) mod supervision;
+mod schedule;
+mod supervision;
 mod tools;
+mod transaction;
 use super::{Action, Invocation};
 use crate::platform::native;
 use anyhow::{ensure, Context, Result};
@@ -43,7 +46,7 @@ fn file(p: &Path) -> Result<File> {
 }
 pub fn run(input: Invocation) -> Result<i32> {
     if matches!(input.action, Action::Help) {
-        println!("{}\nbuild-cache status | install [--apply]", super::USAGE);
+        println!("{}\nbuild-cache status | clean [--summary] [--apply] [--json]\nbuild-cache install [--apply | --recover] | schedule [--apply | --remove]", super::USAGE);
         return Ok(0);
     }
     let default = native::home()
@@ -52,6 +55,19 @@ pub fn run(input: Invocation) -> Result<i32> {
     let path = input.config.unwrap_or_else(|| default.clone());
     let path = std::path::absolute(path)?;
     let root = default.parent().context("invalid data directory")?;
+    if matches!(input.action, Action::Install { recover: true, .. }) {
+        ensure!(path == default, "recovery requires default config");
+        return transaction::recover(root);
+    }
+    if let Action::Report(args) = &input.action {
+        if args[0] == "scheduled-clean" {
+            return schedule::execute(args);
+        }
+        if args[0] == "schedule" {
+            ensure!(path == default, "schedule requires default config");
+            return schedule::manage(root, args);
+        }
+    }
     let cfg = if path.try_exists()? {
         serde_json::from_slice::<Settings>(&fs::read(&path)?)?
     } else {
@@ -59,11 +75,8 @@ pub fn run(input: Invocation) -> Result<i32> {
         Settings::default()
     };
     cfg.build_limits.validate()?;
-    if let Action::Install { apply, recover } = input.action {
-        ensure!(
-            !recover && path == default,
-            "install requires default config and does not support --recover"
-        );
+    if let Action::Install { apply, .. } = input.action {
+        ensure!(path == default, "install requires default config");
         return install::install(root, &cfg, apply);
     }
     fs::create_dir_all(root)?;

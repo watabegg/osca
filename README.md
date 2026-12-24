@@ -1,12 +1,10 @@
 # shared-build-cache
 
-Rust製のCLIツールで、`cargo`・`go`・`npm` などをラップしてキャッシュ共有と同時実行制御を行う。
+Rust製のビルドキャッシュ共有および同時実行制御ツール。`cargo`、`go`、`npm` などのラッパーを `PATH` 経由で差し込み、キャッシュ共有と並列実行枠を制御する。
 
 ## 日常操作
 
-`batch` は受付枠を使い、`watch` は枠外で実行する。受付枠は通常2枠・混雑時1枠で、深刻なメモリ不足時は新規受付を保留し、待機満員や待機時間切れなどは終了コード75で終了する。
-
-```sh
+```bash
 build-cache jobs
 build-cache stats --since 24h
 build-cache doctor --json
@@ -15,55 +13,54 @@ build-cache run --kind batch -- npm run build
 build-cache run --kind watch -- npm run dev
 ```
 
-`BUILD_CACHE_BYPASS=1` を指定するとラッパーのキャッシュ上書きを無効にし、`BUILD_CACHE_LIMITS=off` を指定すると制限を無効にする。
+- `batch` は同時実行枠を消費し、`watch` は枠外で動作する。通常は2枠、混雑時は1枠、深刻なメモリ不足時は新規バッチ受付を保留する。待機満員または時間切れでは終了コード `75` を返す。
+- `BUILD_CACHE_BYPASS=1` でラッパーのキャッシュ上書きを無効化し、`BUILD_CACHE_LIMITS=off` で制限を無効化する。
 
-## OS別の違いと制限
+## OS別対応表と限界
 
-| 項目 | Linux | Windows（実験対応） | macOS（実験対応） |
+| OS | `build_limits.mode` 既定 | 負荷指標 | CPU上限 |
 | --- | --- | --- | --- |
-| 動作確認 | 通常対応 | Wineでキュー等を確認（実機未確認） | クロスチェックのみ |
-| 基準パス | `~/.config/build-cache/config.json`、`~/.cache/build-cache` | `%LOCALAPPDATA%\shared-build-cache` | `~/Library/Application Support/shared-build-cache` |
-| `build_limits.mode` 既定値 | `off`（制限時は `enforce`） | `enforce`（`adaptive=true`） | `enforce`（`adaptive=true`） |
-| 負荷・CPU制御 | cgroup v2で共通slice合計800%、PSIで負荷連動 | Job Objectで合算CPU上限を試行 | ロードアベレージとメモリ圧、`nice` と並列数（CPU強制上限なし） |
-| `clean`・自動削除・`install --recover` | 対応 | 非対応 | 非対応 |
+| Linux | `off`（`enforce` で枠制御） | `~/.local/state/build-cache/pressure-mode` の `admission` 一行（PSI不明時は通常枠） | `systemd` ユーザーセッション・`busctl`・cgroup v2 CPUコントローラで共通slice合計 `800%`（独立 `sccache` 等は対象外） |
+| Windows | `enforce`（`adaptive=true`） | CPU時間差とメモリ | Job Object で同一保存先・セッション内の合算上限を設定（失敗時は警告して続行） |
+| macOS | `enforce`（`adaptive=true`） | ロードアベレージとメモリ圧 | なし（`nice` とツール別並列数で制御） |
 
-LinuxではPSIで負荷を判定し、`~/.local/state/build-cache/pressure-mode` の `admission` 行で負荷連動を切り替え、PSI不明時は通常枠で動く。独立した `sccache` 等は800%上限の対象外で、scope作成に失敗しても起動し、状態は `doctor --json` の `capabilities` と `degraded` で確認できる。
+- Linux: x64 glibc / musl でテスト済み。前提は `/proc`、FIFO、`flock` 対応ローカルFS、`uv`、`sccache`、`timeout -k`。scope失敗時も起動し `doctor --json` の `capabilities` と `degraded` に反映され、`systemd` なしでも枠とキャッシュは動作する。
+- Windows: 実験対応。Windows 11 VM で上限設定、親強制終了後の直接の子の枠保持、掃除、定期タスク、復旧を確認済みで、実効CPU率は未計測。
+- macOS: 実験対応。クロスコンパイルチェックのみ実施。
 
-WindowsではCPU時間差分と空き物理メモリで負荷を判定し、Job Objectは同じ保存先・同一セッション内で上限を共有する（Wineでは設定に失敗し、失敗時は警告を出して枠制御とツール並列数で続行する）。
+Windows と macOS では別プロセスが枠を保持し、ラッパー強制終了時は Windows の Job Object または macOS 非対話時の同じプロセスグループを追跡する（失敗時や macOS 対話時は直接の子のみ）。`jobs` の `supervision` と `cpu_control` が実際の状態、`doctor --json` の `capabilities.hard_cap_supported` が設定の可否、`status` が保存先を示す。
 
-macOSではロードアベレージとメモリ圧で負荷を判定する。
+## 導入
 
-WindowsとmacOSでは `status` で保存先を表示し、`doctor --json` の `capabilities.hard_cap_supported` は機能の確認であって各ジョブへの適用保証ではなく、枠制御はラッパーの寿命までで強制終了で残った孫プロセスは追跡しない。
+全OS共通で Rust/Cargo と対象ツールを `PATH` 上に用意し、プロジェクトルートでビルドして確認後に適用する。
 
-## 導入手順
+Linux / macOS の手順は次の通り。
 
-全OS共通で、Rust/Cargoとラップ対象のツールが `PATH` 上に必要になる。リポジトリルートでビルドし、確認後に適用する。
-
-```sh
+```bash
 cargo build --release --locked
 target/release/build-cache install
 target/release/build-cache install --apply
 ```
 
-Windows PowerShellでは `.\target\release\build-cache.exe install` と `.\target\release\build-cache.exe install --apply` を使う。
+- Linux は `~/.local/bin` を `PATH` へ追加する（設定反映先は `.bashrc`・`.profile`、対象は Go・Cargo、Codex、Claude、systemd）。Bash 以外は `~/.local/share/build-cache/wrappers` を `PATH` 先頭へ置く。設定ファイルは `~/.config/build-cache/config.json`。
+- macOS は `~/Library/Application Support/shared-build-cache` を基準に `config.json`、`cache`、`bin` を配置し、`install --apply` で表示された `bin` を手動で `PATH` 先頭へ追加する。
 
-Linuxでは `/proc` とFIFO・`flock` 対応のローカルファイルシステム、さらに `uv`・`sccache`・`timeout -k` を前提とする。CPU上限機能を使う場合は `systemd` ユーザーセッションおよび `busctl`・cgroup v2 CPUコントローラも必要だが、`systemd` なしでも枠制御とキャッシュ共有は動く。`~/.local/bin` を `PATH` に追加し、Bash以外では `~/.local/share/build-cache/wrappers` を `PATH` 先頭へ置く（設定反映先は `.bashrc`・`.profile`、Go・Cargo、Codex、Claude、systemd）。
+Windows (PowerShell) の手順は次の通り。
 
-WindowsとmacOSでは、基準パス配下に `config.json`・`cache`・`bin` を作成し、導入時の `PATH` で見つかったツールだけを配置する。`install --apply` 後に表示された `bin` を `PATH` 先頭へ手動で追加する。設定後はいずれのOSでも新しいシェルで `build-cache doctor --json` を実行する。
-
-## クリーンアップと復旧
-
-Linuxのキャッシュ保存先 `~/.cache/build-cache` は7日・40GiBを目安に管理する。まずは確認のみを行う。
-
-```sh
-build-cache clean --summary --json
+```powershell
+cargo build --release --locked
+.\target\release\build-cache.exe install
+.\target\release\build-cache.exe install --apply
 ```
 
-実際に削除するときは `build-cache clean --summary --json --apply` を実行する。`systemd --user` が使える環境では、任意で定期削除のタイマーを有効化できる。
+- Windows は `%LOCALAPPDATA%\shared-build-cache` を基準に `config.json`、`cache`、`bin` を配置し、`install --apply` で表示された `bin` を手動で `PATH` 先頭へ追加する。
 
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now build-cache-clean.timer
-```
+Windows と macOS の導入は実行時に `PATH` で見つかったツールのみを対象とし、更新前の `bin.previous` が残る場合は別途移動する。`PATH` 設定後、新しいシェルで `build-cache doctor --json` を実行して確認する。
 
-Linuxで導入が中断した場合は、同じ `HOME` で `target/release/build-cache install --recover` を実行する。WindowsとmacOSで更新するときは、`bin.previous` が残っていれば別の場所へ移動してから再適用する。
+## 掃除と復旧
+
+- 掃除の目安は全OS共通で7日・40GiB。`build-cache clean --summary --json` で対象を確認し、実際の削除は `build-cache clean --summary --json --apply` を実行する。
+- Windows と macOS はラッパー実行中の削除を見送り、`cache` 配下の `go/build`、`rust/build`、`node/turbo`、`node/npm/_cacache`、`python/pip/http-v2`、`python/pip/wheels` の通常ファイルのみを対象とする。Goモジュール、`uv`、`sccache`、リンクは除外する。
+- Linux の保存先は `~/.cache/build-cache`。`systemd --user` が使える場合は `systemctl --user daemon-reload` と `systemctl --user enable --now build-cache-clean.timer` で定期掃除を有効化する。
+- Windows と macOS の定期掃除は導入とは別で、任意で3時間ごとに実行する（Windows タスクスケジューラはログオン時のみ、macOS は `launchd`）。`build-cache schedule` で確認し、`build-cache schedule --apply` で登録する。解除は `build-cache schedule --remove` を実行する。
+- 全OS共通で導入が中断した場合は、同じユーザーでビルドしたバイナリから `install --recover` を実行する。Windows と macOS は中断した世代を退避し、ユーザーが編集した設定を保持する。

@@ -1,5 +1,7 @@
-use super::supervision::{self, ProcessTree};
+use super::supervision;
 use super::{file, queue, tools, Settings};
+use crate::platform::contracts::ProcessTree;
+use crate::platform::contracts::ResourceController;
 use crate::{
     app::{
         events,
@@ -85,12 +87,12 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
         }
         queue::Admission::Start(f) => {
             cmd.env(queue::TOKEN, f.path().file_name().unwrap());
-            match native::limit(root, limits.cpu_percent) {
+            match native::Resources::limit(root, limits.cpu_percent) {
                 Ok(handle) => quota = Some(handle),
-                Err(e) => eprintln!("build-cache: {} unavailable: {e}", native::CPU),
+                Err(e) => eprintln!("build-cache: {} unavailable: {e}", native::Resources::CPU),
             }
             let backend = if quota.is_some() {
-                native::CPU
+                native::Resources::CPU
             } else {
                 "unavailable"
             };
@@ -113,6 +115,10 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
             (limits.cpu_percent / 100).max(1),
         );
     }
+    let Some(_cache_lock) = super::cleanup::guard(root)? else {
+        log(75, wait, true);
+        return Ok(75);
+    };
     let status = cmd
         .status()
         .with_context(|| format!("launch {}", run.tool))?;
