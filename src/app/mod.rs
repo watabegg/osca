@@ -85,3 +85,8 @@ pub fn parse() -> Result<Invocation> {
     };
     Ok(Invocation { config, action })
 }
+
+#[cfg(any(windows, target_os = "macos"))]
+pub mod desktop;
+pub mod events;
+pub mod execution;

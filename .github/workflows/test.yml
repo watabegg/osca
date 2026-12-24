@@ -5,14 +5,14 @@ permissions:
   contents: read
 
 jobs:
-  core:
+  desktop:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --locked --lib
+      - run: cargo test --locked -- --test-threads=1
   linux:
     runs-on: ubuntu-latest
     strategy:

@@ -1,0 +1,112 @@
+use super::{file, queue, tools, Settings};
+use crate::{
+    app::{
+        events,
+        execution::{parallelism, Execution},
+        Run,
+    },
+    platform::native,
+};
+use anyhow::{ensure, Context, Result};
+use sbc_core::policy;
+use serde_json::{json, Value};
+use std::{fs, path::Path, process::Command, time::Instant};
+fn record(root: &Path, event: Value) -> Result<()> {
+    let dir = root.join("events");
+    fs::create_dir_all(&dir)?;
+    let f = file(&dir.join("lock"))?;
+    if f.try_lock().is_ok() {
+        events::append(&dir, file, event)?;
+    }
+    Ok(())
+}
+pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
+    let limits = &cfg.build_limits;
+    let Some(Execution {
+        depth,
+        bypass,
+        managed,
+    }) = Execution::from_env(limits)
+    else {
+        return Ok(126);
+    };
+    let family = tools::family(&run.tool);
+    let tool = if family == "manual" {
+        "manual"
+    } else {
+        &run.tool
+    };
+    let mut cmd = if family == "manual" {
+        ensure!(run.force.is_some(), "unknown wrapper");
+        Command::new(&run.tool)
+    } else {
+        Command::new(tools::resolve(tool).with_context(|| format!("missing tool: {tool}"))?)
+    };
+    cmd.args(&run.args)
+        .env("BUILD_CACHE_LAUNCH_DEPTH", (depth + 1).to_string());
+
+    if !bypass {
+        tools::cache(&mut cmd, root)?;
+    }
+    let (op, batch) = policy::classify(tool, &run.args);
+    let batch = run.force.unwrap_or(batch);
+    let start = Instant::now();
+    let log = |code: i32, wait: u128, rejected: bool| {
+        let _ = record(
+            root,
+            json!({"tool":tool,"command":op,"code":code,"wait_ms":wait,"duration_ms":start.elapsed().as_millis(),"cache_bypass":bypass,"limits_off":!managed,"rejected":rejected}),
+        );
+    };
+    let lease = if managed {
+        queue::enter(root, cfg, tool, op, batch)?
+    } else {
+        queue::Admission::Inherited
+    };
+    let wait = start.elapsed().as_millis();
+    let mut quota = None;
+    match &lease {
+        queue::Admission::Busy => {
+            log(75, wait, true);
+            eprintln!("build-cache: admission limit or timeout");
+            return Ok(75);
+        }
+        queue::Admission::Start(f) => {
+            cmd.env(queue::TOKEN, f.path().file_name().unwrap());
+            match native::limit(root, limits.cpu_percent) {
+                Ok(handle) => quota = Some(handle),
+                Err(e) => eprintln!("build-cache: {} unavailable: {e}", native::CPU),
+            }
+            let backend = if quota.is_some() {
+                native::CPU
+            } else {
+                "unavailable"
+            };
+            queue::mark_control(root, f, backend)?;
+        }
+        queue::Admission::Inherited => (),
+    }
+    if managed {
+        parallelism(
+            &mut cmd,
+            limits,
+            tool,
+            family,
+            (limits.cpu_percent / 100).max(1),
+        );
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("launch {}", run.tool))?;
+    drop(lease);
+    #[cfg(unix)]
+    let code = {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+    };
+    #[cfg(windows)]
+    let code = status.code().unwrap_or(1);
+    log(code, wait, false);
+    Ok(code)
+}

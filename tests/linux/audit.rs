@@ -1,4 +1,4 @@
-mod common;
+use super::common;
 use common::*;
 use std::{fs, process::Stdio, time::Duration};
 

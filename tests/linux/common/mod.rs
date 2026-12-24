@@ -16,7 +16,7 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let p = root.path();
         let mut cfg: Value =
-            serde_json::from_str(include_str!("../../config.example.json")).unwrap();
+            serde_json::from_str(include_str!("../../../config.example.json")).unwrap();
         for (k, d) in [
             ("bin_dir", "wrap"),
             ("state_dir", "state"),
