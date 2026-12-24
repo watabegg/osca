@@ -17,7 +17,7 @@ fn wait(mut ready: impl FnMut() -> bool) {
     }
 }
 fn cli(dir: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(env::var_os("SBC_TEST_BIN").unwrap_or_else(|| BIN.into()));
     cmd.current_dir(dir)
         .env("HOME", dir)
         .env("LOCALAPPDATA", dir)
@@ -175,4 +175,28 @@ fn wait_timeout_and_watch() {
     assert_eq!(report(d, "jobs")["waiting"], json!([]));
     fs::write(d.join("release"), "").unwrap();
     assert!(first.wait().unwrap().success());
+}
+
+#[test]
+fn killed_launcher_keeps_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::create_dir_all(root(d)).unwrap();
+    fs::write(root(d).join("config.json"),json!({"adaptive":false,"build_limits":{"mode":"enforce","slots":1,"cpu_percent":100,"wait_seconds":10}}).to_string()).unwrap();
+    let mut parent = run(d, "first").spawn().unwrap();
+    wait(|| d.join("first").exists());
+    let data = report(d, "doctor");
+    let job = &data["running"][0];
+    println!(
+        "control={} supervisor={}",
+        job["cpu_control"], job["supervision"]
+    );
+    assert_ne!(job["pid"], parent.id());
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    let mut next = run(d, "second").spawn().unwrap();
+    wait(|| report(d, "jobs")["waiting"].as_array().unwrap().len() == 1);
+    assert!(!d.join("second").exists());
+    fs::write(d.join("release"), "").unwrap();
+    assert!(next.wait().unwrap().success());
 }

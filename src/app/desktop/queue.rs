@@ -26,6 +26,7 @@ pub struct Job {
     pub command: String,
     pub batch: bool,
     pub running: bool,
+    pub supervision: Option<String>,
     pub cpu_control: Option<String>,
     key: String,
 }
@@ -85,7 +86,32 @@ pub fn snapshot(dir: &Path) -> Result<Registry> {
     let _guard = lock(dir)?;
     Registry::load(dir)
 }
-pub fn mark_control(dir: &Path, owner: &NamedTempFile, backend: &str) -> Result<()> {
+pub fn takeover(dir: &Path, key: &str) -> Result<NamedTempFile> {
+    let _guard = lock(dir)?;
+    let mut state = Registry::load(dir)?;
+    let job = state
+        .jobs
+        .iter_mut()
+        .find(|j| j.key == key && j.running && j.cpu_control.is_none())
+        .context("launcher disappeared before handoff")?;
+    let owner = tempfile::Builder::new().prefix("lease-").tempfile_in(dir)?;
+    owner.as_file().lock()?;
+    job.pid = std::process::id();
+    job.key = owner
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    state.save(dir)?;
+    Ok(owner)
+}
+pub fn mark_control(
+    dir: &Path,
+    owner: &NamedTempFile,
+    backend: &str,
+    supervision: &str,
+) -> Result<()> {
     let _guard = lock(dir)?;
     let mut state = Registry::load(dir)?;
     let job = state
@@ -93,6 +119,7 @@ pub fn mark_control(dir: &Path, owner: &NamedTempFile, backend: &str) -> Result<
         .iter_mut()
         .find(|j| dir.join(&j.key) == owner.path())
         .context("lost active ticket")?;
+    job.supervision = Some(supervision.into());
     job.cpu_control = Some(backend.to_owned());
     state.save(dir)
 }
@@ -166,6 +193,7 @@ pub fn enter(
                 command: command.into(),
                 batch,
                 running: false,
+                supervision: None,
                 cpu_control: None,
                 key: key.clone(),
             });

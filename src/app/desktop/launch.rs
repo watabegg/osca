@@ -1,3 +1,4 @@
+use super::supervision::{self, ProcessTree};
 use super::{file, queue, tools, Settings};
 use crate::{
     app::{
@@ -10,6 +11,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use sbc_core::policy;
 use serde_json::{json, Value};
+use std::env;
 use std::{fs, path::Path, process::Command, time::Instant};
 fn record(root: &Path, event: Value) -> Result<()> {
     let dir = root.join("events");
@@ -57,12 +59,23 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
             json!({"tool":tool,"command":op,"code":code,"wait_ms":wait,"duration_ms":start.elapsed().as_millis(),"cache_bypass":bypass,"limits_off":!managed,"rejected":rejected}),
         );
     };
-    let lease = if managed {
-        queue::enter(root, cfg, tool, op, batch)?
+    cmd.env_remove(supervision::HANDOFF);
+    let (lease, outer, wait) = if let Ok(handoff) = env::var(supervision::HANDOFF) {
+        let (owner, outer, wait) = supervision::accept(root, &handoff)?;
+        (queue::Admission::Start(owner), Some(outer), wait)
     } else {
-        queue::Admission::Inherited
+        let lease = if managed {
+            queue::enter(root, cfg, tool, op, batch)?
+        } else {
+            queue::Admission::Inherited
+        };
+        let wait = start.elapsed().as_millis();
+        if let queue::Admission::Start(owner) = &lease {
+            return supervision::delegate(owner, wait);
+        }
+        (lease, None, wait)
     };
-    let wait = start.elapsed().as_millis();
+    let mut tree = None;
     let mut quota = None;
     match &lease {
         queue::Admission::Busy => {
@@ -81,7 +94,13 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
             } else {
                 "unavailable"
             };
-            queue::mark_control(root, f, backend)?;
+            tree = native::Tree::attach().ok();
+            let tracking = if tree.is_some() {
+                native::Tree::BACKEND
+            } else {
+                "direct-child"
+            };
+            queue::mark_control(root, f, backend, tracking)?;
         }
         queue::Admission::Inherited => (),
     }
@@ -97,16 +116,13 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
     let status = cmd
         .status()
         .with_context(|| format!("launch {}", run.tool))?;
+    if let (Some(outer), Some(tree)) = (outer, tree) {
+        if let Err(e) = supervision::drain(root, &outer, &tree) {
+            eprintln!("build-cache: descendant tracking unavailable: {e}");
+        }
+    }
     drop(lease);
-    #[cfg(unix)]
-    let code = {
-        use std::os::unix::process::ExitStatusExt;
-        status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
-    };
-    #[cfg(windows)]
-    let code = status.code().unwrap_or(1);
+    let code = supervision::exit_code(status);
     log(code, wait, false);
     Ok(code)
 }

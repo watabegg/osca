@@ -3,6 +3,7 @@ mod install;
 mod launch;
 mod queue;
 mod report;
+pub(crate) mod supervision;
 mod tools;
 use super::{Action, Invocation};
 use crate::platform::native;

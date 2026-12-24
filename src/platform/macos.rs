@@ -105,3 +105,34 @@ pub fn hard_cap_supported(_: u32) -> bool {
 pub fn alias(_binary: &Path, dest: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink("build-cache", dest)
 }
+
+pub struct Tree(i32);
+impl crate::app::desktop::supervision::ProcessTree for Tree {
+    const BACKEND: &'static str = "noninteractive-process-group";
+    fn attach() -> io::Result<Self> {
+        unsafe {
+            // Preserve terminal job control for interactive builds.
+            if [0, 1, 2].into_iter().any(|fd| libc::isatty(fd) == 1) {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(libc::getpid()))
+        }
+    }
+    fn remaining(&self) -> io::Result<Vec<u32>> {
+        let mut pids = [0i32; 128];
+        let n = unsafe {
+            libc::proc_listpgrppids(self.0, pids.as_mut_ptr().cast(), size_of_val(&pids) as i32)
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pids
+            .into_iter()
+            .filter(|pid| *pid > 0 && *pid != self.0)
+            .map(|pid| pid as u32)
+            .collect())
+    }
+}
