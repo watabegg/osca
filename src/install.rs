@@ -322,6 +322,16 @@ pub fn plan(c: &Config) -> Result<Vec<(PathBuf, String)>> {
     ));
     Ok(edits)
 }
+pub fn check_live() -> Result<()> {
+    let live = config::home().join(".local/share/build-cache");
+    ensure!(
+        !live.try_exists()? || live.join("build-cache").is_file(),
+        "unrecognized installation at {}",
+        live.display()
+    );
+    Ok(())
+}
+
 pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
     // The lock and recovery record must remain discoverable if state_dir moves.
     let cfg_dir = path.parent().context("missing config directory")?;
@@ -355,6 +365,9 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
         !pending.try_exists()?,
         "interrupted installation: run build-cache install --recover"
     );
+    if apply {
+        check_live()?;
+    }
     let c = &bootstrap::candidate(path)?;
     let mut edits = plan(c)?;
     if !path.try_exists()? {
@@ -381,10 +394,7 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
         "unmanaged install path"
     );
     if let Ok(old) = fs::read_link(&cli) {
-        ensure!(
-            old == live.join("manager.py") || old == live.join("build-cache"),
-            "unmanaged command"
-        );
+        ensure!(old == live.join("build-cache"), "unmanaged command");
     } else {
         ensure!(!cli.exists(), "unmanaged command")
     }

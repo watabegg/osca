@@ -43,18 +43,18 @@ fn bad_config() {
 }
 
 #[test]
-fn preview_preserves_python_install() {
+fn preserve_unrecognized_install() {
     let f = Fixture::new();
     let live = f.path(".local/share/build-cache");
     fs::create_dir_all(&live).unwrap();
-    fs::write(live.join("manager.py"), "original").unwrap();
+    fs::write(live.join("unrelated"), "original").unwrap();
     for op in ["clean", "install"] {
         let out = f.cmd("cli").args([op, "--apply"]).output().unwrap();
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("Python installation active"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unrecognized installation"));
     }
     assert_eq!(
-        fs::read_to_string(live.join("manager.py")).unwrap(),
+        fs::read_to_string(live.join("unrelated")).unwrap(),
         "original"
     );
 }
@@ -66,6 +66,7 @@ fn failed_cli_switch_restores_settings_and_generation() {
     f.save();
     let live = f.path(".local/share/build-cache");
     fs::create_dir_all(f.path(".local/share/old")).unwrap();
+    fs::write(f.path(".local/share/old/build-cache"), "previous").unwrap();
     std::os::unix::fs::symlink("old", &live).unwrap();
     fs::write(f.path(".bashrc"), "untouched").unwrap();
     fs::write(f.path(".local/bin"), "not a directory").unwrap();
@@ -88,6 +89,7 @@ fn last_link_failure_reverts_live_link() {
     let live = f.path(".local/share/build-cache");
     fs::create_dir_all(f.path(".local/share/old")).unwrap();
     fs::create_dir_all(f.path(".local/bin")).unwrap();
+    fs::write(f.path(".local/share/old/build-cache"), "previous").unwrap();
     std::os::unix::fs::symlink("old", &live).unwrap();
     fs::write(f.path(".bashrc"), "original").unwrap();
     let out = std::process::Command::new("/bin/sh")

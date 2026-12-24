@@ -47,16 +47,8 @@ build-cache install [--apply | --recover]"
         );
         return Ok(0);
     }
-    if name == "build-cache"
-        && matches!(args[0].to_str(), Some("install" | "clean"))
-        && args.iter().any(|x| x == "--apply" || x == "--recover")
-    {
-        ensure!(
-            !config::home()
-                .join(".local/share/build-cache/manager.py")
-                .try_exists()?,
-            "Python installation active, preview cannot apply changes"
-        );
+    if name == "build-cache" && args[0] == "clean" && args.iter().any(|x| x == "--apply") {
+        install::check_live()?;
     }
     if name == "build-cache" && args[0] == "install" {
         ensure!(

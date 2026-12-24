@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     os::fd::AsRawFd,
-    os::unix::fs::symlink,
+    os::unix::fs::{symlink, MetadataExt},
     time::{Duration, SystemTime},
 };
 fn fixture() -> Fixture {
@@ -75,27 +75,24 @@ fn root_symlink() {
     assert!(p.exists());
 }
 #[test]
-fn compare_legacy() {
+fn go_plan_matches_allocated_bytes() {
     let f = fixture();
-    populate(&f);
-    let o = std::process::Command::new("python3")
-        .args(["-B", "manager.py", "--config"])
-        .arg(f.path(".config/build-cache/config.json"))
-        .args(["clean", "--json"])
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{o:?}");
-    let old: Value = serde_json::from_slice(&o.stdout).unwrap();
-    let new = report(&f, false);
-    for k in [
-        "actions",
-        "total_bytes",
-        "planned_bytes",
-        "entries",
-        "remaining_bytes",
-    ] {
-        assert_eq!(old[k], new[k], "{k}")
-    }
+    let file = populate(&f);
+    let bytes = fs::metadata(&file).unwrap().blocks() * 512;
+    let plan = report(&f, false);
+    assert_eq!(
+        plan["actions"],
+        json!([{"name":"go","path":file,"bytes":bytes,"status":"planned","reason":"expired"}])
+    );
+    assert_eq!(
+        plan["entries"],
+        json!([{"name":"go","family":"fixture","kind":"go","bytes":bytes}])
+    );
+    assert_eq!(plan["total_bytes"], bytes);
+    assert_eq!(plan["planned_bytes"], bytes);
+    assert_eq!(plan["remaining_bytes"], 0);
+    assert_eq!(plan["removed_bytes"], 0);
+    assert!(file.exists());
 }
 
 #[test]
@@ -137,18 +134,21 @@ case "$4" in /proc/self/fd/*) unlink "$4/payload" ;; *) exit 2 ;; esac"#,
                 .set_times(fs::FileTimes::new().set_modified(age).set_accessed(age))
                 .unwrap();
         }
-        let legacy = std::process::Command::new("python3")
-            .args(["-B", "manager.py", "--config"])
-            .arg(f.path(".config/build-cache/config.json"))
-            .args(["clean", "--json"])
-            .env("HOME", f.root.path())
-            .output()
-            .unwrap();
-        assert!(legacy.status.success(), "{legacy:?}");
-        let plan: Value = serde_json::from_slice(&legacy.stdout).unwrap();
-        let rust = report(&f, false);
-        assert_eq!(rust["actions"], plan["actions"], "{kind}");
-        assert_eq!(rust["actions"].as_array().unwrap().len(), 1, "{kind}");
+        let plan = report(&f, false);
+        let bytes = (fs::metadata(&old).unwrap().blocks()
+            + if kind == "children" {
+                fs::metadata(&dir).unwrap().blocks()
+            } else {
+                0
+            })
+            * 512;
+        assert_eq!(
+            plan["actions"],
+            json!([{"name":"sample","path":dir,"bytes":bytes,"status":"planned","reason":"expired"}]),
+            "{kind}"
+        );
+        assert_eq!(plan["planned_bytes"], bytes);
+        assert!(old.exists());
         let applied = report(&f, true);
         assert_eq!(applied["removed_bytes"], plan["planned_bytes"]);
         assert!(!old.exists());

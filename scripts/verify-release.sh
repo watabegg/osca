@@ -37,24 +37,3 @@ for generation in "$first" "$second"; do
   check_generation "$generation"
   isolated "$cli" status --json
 done
-
-# Rehearse the two different CLI targets with no jobs in flight. Only the
-# disposable HOME above is switched. Both releases read exactly the same config.
-config=$base/.config/build-cache/config.json
-cp "$config" "$base/config.before"
-legacy=$(HOME="$base" bash scripts/release.sh pin)
-check_legacy() {
-  HOME="$base" bash scripts/release.sh activate "$legacy"
-  ln -sfnT "$live/manager.py" "$cli"
-  [[ $(readlink -f "$cli") == "$base/.local/share/sbc-releases/$legacy/manager.py" ]]
-  env -i HOME="$base" PATH="$base/tools:/usr/bin:/bin" "$cli" jobs --json
-  env -i HOME="$base" PATH="$base/tools:/usr/bin:/bin" "$live/wrappers/go" version | grep -qx stub
-  cmp "$config" "$base/config.before"
-}
-check_legacy
-ln -s "$second" "$base/switch"
-mv -Tf "$base/switch" "$live"
-ln -sfnT "$live/build-cache" "$cli"
-check_generation "$second"
-cmp "$config" "$base/config.before"
-check_legacy
