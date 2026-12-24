@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+path = "src/core/mod.rs"
+
 [[bin]]
 name = "build-cache"
 path = "src/main.rs"

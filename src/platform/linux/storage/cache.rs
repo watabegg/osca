@@ -1,6 +1,6 @@
 //! Scan through pinned directory descriptors. Do not follow links, even when a
 //! component of the configured root is replaced between planning and cleanup.
-use crate::linux::config::{Config, Entry};
+use crate::platform::linux::config::{Config, Entry};
 use anyhow::{ensure, Result};
 use std::{
     collections::BTreeMap,

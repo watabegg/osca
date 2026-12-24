@@ -1,4 +1,4 @@
-use crate::linux::{
+use crate::platform::linux::{
     cache::*,
     config::{self, Config},
     queue,
@@ -117,7 +117,7 @@ fn remove(c: &Config, root: &File, u: &Unit, lock: &File) -> Result<bool> {
         let uv = u.entry.kind == "uv";
         if uv || u.entry.stop_sccache {
             let pinned = directory(&item)?;
-            let mut cmd = Command::new(super::host::utility("timeout")?);
+            let mut cmd = Command::new(crate::platform::linux::host::utility("timeout")?);
             cmd.args(["-k", "1", "60"]).envs(&c.environment);
             if uv {
                 cmd.arg(&c.real_uv)

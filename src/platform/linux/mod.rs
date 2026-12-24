@@ -1,88 +1,45 @@
-mod bootstrap;
-mod cache;
-mod cgroup;
-mod clean;
 mod cli;
-mod config;
-mod events;
-mod guardian;
+mod control;
 mod host;
-mod install;
-mod pressure;
-mod queue;
-mod resolve;
-mod runner;
-mod scope;
+mod process;
+mod setup;
+mod storage;
+use crate::app::{Action, Invocation, Run};
 use anyhow::{ensure, Result};
+use control::{cgroup, pressure, queue, scope};
+use process::{guardian, resolve, runner};
 use sbc_core::policy;
+use setup::{bootstrap, config, install};
 use std::{
     env,
-    ffi::OsString,
     os::{fd::AsRawFd, unix::process::CommandExt},
-    path::Path,
 };
-pub fn run() -> Result<i32> {
-    let mut argv = env::args_os();
-    let first = argv.next().unwrap();
-    let name = Path::new(&first).file_name().unwrap().to_str().unwrap();
-    let mut args: Vec<OsString> = argv.collect();
-    let mut path = config::default_path();
-    if name == "build-cache" && args.len() > 1 && args[0] == "--config" {
-        path = args[1].clone().into();
-        args.drain(0..2);
-    }
-    if name == "build-cache" && (args.is_empty() || args[0] == "--help") {
-        println!(
-            "build-cache [--config PATH] jobs | doctor | stats [--since 24h] [--json]
-build-cache run --kind batch|watch -- COMMAND [ARGS...]
-build-cache status | clean [--summary] [--apply] [--json]
-build-cache install [--apply | --recover]"
-        );
-        return Ok(0);
-    }
-    if name == "build-cache" && args[0] == "clean" && args.iter().any(|x| x == "--apply") {
-        install::check_live()?;
-    }
-    if name == "build-cache" && args[0] == "install" {
-        ensure!(
-            args.len() == 1
-                || (args.len() == 2 && (args[1] == "--apply" || args[1] == "--recover")),
-            "install [--apply | --recover]"
-        );
-        ensure!(
-            path == config::default_path(),
-            "install requires the default config path used by wrappers"
-        );
-        return install::install(
-            &path,
-            args.len() == 2,
-            args.get(1).is_some_and(|a| a == "--recover"),
-        );
-    }
-    let c = config::Config::load(&path)?;
-    let explicit = name == "build-cache" && args[0] == "run";
-    let mut force = None;
-    let command;
-    let name = if explicit {
-        ensure!(
-            args.len() >= 5 && args[1] == "--kind" && args[3] == "--",
-            "run --kind batch|watch -- command"
-        );
-        force = Some(match args[2].to_str() {
-            Some("batch") => true,
-            Some("watch") => false,
-            _ => anyhow::bail!("unknown kind"),
-        });
-        command = args[4].clone();
-        args.drain(0..5);
-        command
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("invalid command"))?
-    } else if name == "build-cache" {
-        return cli::report(&c, &args);
-    } else {
-        name
+use storage::{cache, clean, events};
+pub fn run(input: Invocation) -> Result<i32> {
+    let path = input.config.unwrap_or_else(config::default_path);
+    let Run { tool, args, force } = match input.action {
+        Action::Help => {
+            println!("{}\nbuild-cache status | clean [--summary] [--apply] [--json]\nbuild-cache install [--apply | --recover]",crate::app::USAGE);
+            return Ok(0);
+        }
+        Action::Install { apply, recover } => {
+            ensure!(
+                path == config::default_path(),
+                "install requires the default config path used by wrappers"
+            );
+            return install::install(&path, apply || recover, recover);
+        }
+        Action::Report(args) => {
+            if args[0] == "clean" && args.iter().any(|x| x == "--apply") {
+                install::check_live()?;
+            }
+            return cli::report(&config::Config::load(&path)?, &args);
+        }
+        Action::Run(run) => run,
     };
+    let c = config::Config::load(&path)?;
+    let name = tool.as_str();
+    let explicit = force.is_some();
     let depth = env::var("BUILD_CACHE_LAUNCH_DEPTH")
         .unwrap_or_else(|_| "0".into())
         .parse::<u32>()

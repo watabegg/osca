@@ -1,4 +1,4 @@
-use crate::linux::{config::Config, events, queue, scope};
+use crate::platform::linux::{config::Config, events, queue, scope};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -91,8 +91,8 @@ fn jobs(c: &Config, doctor: bool) -> Result<Value> {
             "pressure":psi,
             "cgroup_v2":super::cgroup::available(),
             "systemd_user":manager.is_some(),
-            "busctl":super::host::utility("busctl").ok(),
-            "timeout":super::host::utility("timeout").ok(),
+            "busctl":crate::platform::linux::host::utility("busctl").ok(),
+            "timeout":crate::platform::linux::host::utility("timeout").ok(),
             "inside_build_slice":inside,
             "slice_quota_matches":j["cpu_max"].as_str().is_some_and(|s|scope::matches(s,c.build_limits.cpu_percent)),
         });
@@ -117,7 +117,7 @@ pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
                 _ => anyhow::bail!("invalid {op} argument"),
             }
         }
-        let data = crate::linux::clean::report(c, op, apply, summary, wait)?;
+        let data = crate::platform::linux::clean::report(c, op, apply, summary, wait)?;
         if args.iter().any(|a| a == "--json") {
             println!("{data}")
         } else {

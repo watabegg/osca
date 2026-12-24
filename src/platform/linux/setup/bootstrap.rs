@@ -1,4 +1,4 @@
-use crate::linux::{
+use crate::platform::linux::{
     config::{self, Config},
     resolve,
 };
@@ -14,7 +14,7 @@ pub fn candidate(path: &Path) -> Result<Config> {
         path == config::default_path(),
         "bootstrap requires default path"
     );
-    let source = include_str!("../../config.example.json")
+    let source = include_str!("../../../../config.example.json")
         .replace("/home/watabegg/", &format!("{}/", home.display()));
     let mut c: Config = serde_json::from_str(&source)?;
     c.real_uv = resolve::find(&c, "uv", 1)?;

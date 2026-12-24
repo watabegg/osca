@@ -1,14 +1,7 @@
-#[cfg(target_os = "linux")]
-mod linux;
-
-#[cfg(not(target_os = "linux"))]
-compile_error!(
-    "The build-cache executable requires Linux. Build the portable core with cargo build --lib."
-);
-
-#[cfg(target_os = "linux")]
+mod app;
+mod platform;
 fn main() {
-    std::process::exit(match linux::run() {
+    std::process::exit(match app::parse().and_then(platform::run) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("build-cache: {e:#}");

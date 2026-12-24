@@ -1,5 +1,5 @@
 //! Linux-only synchronous job control. No threads can be running across fork.
-use crate::linux::guardian;
+use crate::platform::linux::guardian;
 use anyhow::Result;
 use libc::*;
 use std::{

@@ -1,6 +1,6 @@
 //! A FIFO has one writer owner (plus its guardian) and no payload. Its last
 //! writer disappearing wakes the next waiter, even when the owner was killed.
-use crate::linux::{
+use crate::platform::linux::{
     config::{self, Config},
     runner::{cancel, Signals},
 };
@@ -192,7 +192,14 @@ pub fn enter(
     batch: bool,
     sig: &Signals,
 ) -> Result<Decision> {
-    enter_with(c, tool, command, batch, sig, crate::linux::pressure::sample)
+    enter_with(
+        c,
+        tool,
+        command,
+        batch,
+        sig,
+        crate::platform::linux::pressure::sample,
+    )
 }
 
 fn enter_with(
@@ -201,11 +208,11 @@ fn enter_with(
     command: &str,
     batch: bool,
     sig: &Signals,
-    mut sample: impl FnMut(&Config, &Path) -> Result<crate::linux::pressure::Level>,
+    mut sample: impl FnMut(&Config, &Path) -> Result<crate::platform::linux::pressure::Level>,
 ) -> Result<Decision> {
     let root = root(c);
     let mut ticket = None::<Lease>;
-    crate::linux::pressure::mode(c)?;
+    crate::platform::linux::pressure::mode(c)?;
     let queued = now();
     let deadline = queued + c.build_limits.wait_seconds * 1000;
     let mut job = Job {
@@ -234,7 +241,8 @@ fn enter_with(
                 j.key == parent
                     && j.job.started.is_some()
                     && !j.key.starts_with("p-")
-                    && (j.job.scope != "ok" || crate::linux::scope::inside(std::process::id()))
+                    && (j.job.scope != "ok"
+                        || crate::platform::linux::scope::inside(std::process::id()))
             }) {
                 return Ok(Decision::Go(Box::new(Admission {
                     inherited: Some(
@@ -271,7 +279,7 @@ fn enter_with(
             .iter()
             .filter(|a| a.key.starts_with("p-"))
             .collect::<Vec<_>>();
-        use crate::linux::pressure::Level;
+        use crate::platform::linux::pressure::Level;
         let level = if !batch || before.is_empty() {
             sample(c, &root).unwrap_or_else(|e| {
                 eprintln!("build-cache: pressure unavailable: {e}");
@@ -280,7 +288,7 @@ fn enter_with(
         } else {
             Level::Normal
         };
-        use sbc_core::admission::{Action, Demand};
+        use sbc_core::scheduler::admission::{Action, Demand};
         let demand = Demand {
             batch,
             ahead: before.len(),
@@ -306,7 +314,7 @@ fn enter_with(
             }
         }
         if ticket.is_none() {
-            if waiting.len() >= sbc_core::admission::MAX_WAITING {
+            if waiting.len() >= sbc_core::scheduler::admission::MAX_WAITING {
                 return Ok(busy("queue full"));
             }
             ticket = Some(Lease::new(&root, "q", job.clone())?);

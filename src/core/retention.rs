@@ -1,5 +1,22 @@
-//! Select expired entries before reclaiming extra space. The backend must
-//! independently verify ownership, locks and file identity before removing data.
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+fn one() -> usize {
+    1
+}
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub name: String,
+    pub relative: PathBuf,
+    pub family: String,
+    pub kind: String,
+    #[serde(default)]
+    pub stop_sccache: bool,
+    #[serde(default = "one")]
+    pub depth: usize,
+}
+/// Select expired entries before reclaiming extra space. The backend must
+/// independently verify ownership, locks and file identity before removing data.
 pub struct Retention {
     pub min_age_hours: f64,
     pub retention_days: f64,

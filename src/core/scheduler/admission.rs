@@ -1,5 +1,5 @@
 //! A snapshot must be taken under the same lock that publishes a new job.
-use crate::pressure::Level;
+use super::pressure::Level;
 
 pub const MAX_WAITING: usize = 32;
 

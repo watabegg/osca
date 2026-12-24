@@ -1,4 +1,4 @@
-use crate::linux::config::{self, Config};
+use crate::platform::linux::config::{self, Config};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::{

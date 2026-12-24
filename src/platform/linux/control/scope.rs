@@ -1,6 +1,7 @@
+use super::cgroup;
 pub use super::cgroup::inside;
 use super::cgroup::SLICE;
-use super::{cgroup, host};
+use crate::platform::linux::host;
 use std::{
     fs,
     path::PathBuf,
@@ -47,7 +48,7 @@ pub fn matches(v: &str, percent: u32) -> bool {
 }
 pub fn attach(pid: i32, percent: u32) -> &'static str {
     if !inside(pid as u32) {
-        let unit = format!("sbc-{}-{}.scope", pid, crate::linux::queue::now());
+        let unit = format!("sbc-{}-{}.scope", pid, crate::platform::linux::queue::now());
         let Ok(busctl) = host::utility("busctl") else {
             return "scope-unavailable";
         };

@@ -1,6 +1,6 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -24,21 +24,6 @@ impl Default for Limits {
             cpu_percent: 800,
         }
     }
-}
-fn one() -> usize {
-    1
-}
-#[derive(Deserialize, Serialize, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct Entry {
-    pub name: String,
-    pub relative: PathBuf,
-    pub family: String,
-    pub kind: String,
-    #[serde(default)]
-    pub stop_sccache: bool,
-    #[serde(default = "one")]
-    pub depth: usize,
 }
 impl Limits {
     pub fn parallelism(
