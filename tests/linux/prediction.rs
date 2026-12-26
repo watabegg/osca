@@ -22,6 +22,9 @@ fn report(f: &Fixture, args: &[&str]) -> Value {
 // Seed measured samples with deterministic usage so host load cannot affect admission.
 fn train(f: &Fixture, op: &str, cores: u64) {
     assert!(f.cmd("go").arg(op).status().unwrap().success());
+    seed(f, cores);
+}
+fn seed(f: &Fixture, cores: u64) {
     let dir = f.path("state/events");
     let file = fs::read_dir(&dir)
         .unwrap()
@@ -83,5 +86,36 @@ fn only_one_successor_passes_the_head() {
     fs::write(f.path("done"), "").unwrap();
     for j in [&mut first, &mut heavy, &mut second, &mut third] {
         assert!(j.wait().unwrap().success())
+    }
+}
+
+#[test]
+fn workspace_history_only_trusted_for_the_selected_package() {
+    let f = fixture();
+    f.tool("npm", "exit 0");
+    assert!(f
+        .cmd("npm")
+        .args(["--workspace", "light", "run", "build"])
+        .status()
+        .unwrap()
+        .success());
+    seed(&f, 1);
+    for (selector, expected) in [
+        ("--workspace light", true),
+        ("--workspace=light", true),
+        ("-w light", true),
+        ("--workspace heavy", false),
+        ("--workspace=heavy", false),
+        ("-w heavy", false),
+        ("--workspace light -w heavy", false),
+        ("--workspaces", false),
+        ("", false),
+    ] {
+        let mut args = vec!["explain", "--json", "--", "npm"];
+        args.extend(selector.split_whitespace());
+        args.extend(["run", "build"]);
+        let r = report(&f, &args);
+        assert_eq!(r["reservation"]["trusted"], expected, "{selector}: {r}");
+        assert_eq!(r["prediction"]["basis"] == "exact", expected);
     }
 }

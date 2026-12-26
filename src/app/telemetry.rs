@@ -24,36 +24,95 @@ fn digest(v: impl Hash) -> u64 {
     v.hash(&mut h);
     h.finish()
 }
-fn fingerprint(tool: &str, args: &[OsString]) -> Option<Key> {
-    let cwd = env::current_dir().ok()?;
-    let (op, _) = policy::classify(tool, args);
-    let mut flags = Vec::new();
-    let mut words = args.iter().filter_map(|s| s.to_str());
-    while let Some(word) = words.next() {
+// Keep only build selectors, never the full command line. Pair values with
+// their option so an option-like package name cannot be read as a new flag.
+fn selectors<'a>(tool: &str, args: &'a [OsString]) -> Option<Vec<(&'a str, Option<&'a str>)>> {
+    let mut selected = Vec::new();
+    let mut words = args.iter();
+    while let Some(raw) = words.next() {
+        let word = raw.to_str()?;
         if word == "--" {
             break;
         }
-        let flag = word.split('=').next()?;
-        match flag {
-            "--release"
-            | "--all-features"
-            | "--no-default-features"
-            | "--workspace"
-            | "--all-targets"
-            | "-race" => flags.push(word),
-            "-p" | "--package" | "-F" | "--features" | "--profile" | "--target"
-            | "--manifest-path" | "--filter" | "--prefix" | "-C" | "--workspace-dir" => {
-                flags.push(word);
-                if !word.contains('=') {
-                    flags.extend(words.next());
-                }
+        let (flag, inline) = word
+            .split_once('=')
+            .map_or((word, None), |(k, v)| (k, Some(v)));
+        let option = match (tool, flag) {
+            ("npm", "-w" | "--workspace") => "--workspace",
+            ("npm" | "pnpm", "--prefix" | "--dir" | "-C" | "--filter" | "--workspace-dir") => flag,
+            ("pnpm", "--workspace" | "--filter-prod") => flag,
+            ("turbo" | "npx", "--filter" | "--prefix" | "--dir" | "--workspace-dir" | "-C") => flag,
+            ("npx", "--package" | "-p") => "--package",
+            ("cargo", "-p" | "--package") => "--package",
+            ("cargo", "-F" | "--features") => "--features",
+            (
+                "cargo",
+                "--profile" | "--target" | "--manifest-path" | "-C" | "--bin" | "--example"
+                | "--test" | "--bench" | "--exclude" | "--path",
+            ) => flag,
+            (
+                "go" | "golangci-lint",
+                "-C" | "-tags" | "--tags" | "-run" | "-bench" | "-modfile" | "-coverpkg"
+                | "-buildmode",
+            ) => flag,
+            ("golangci-lint", "-c" | "--config") => flag,
+            (
+                "cargo",
+                "--release"
+                | "--all-features"
+                | "--no-default-features"
+                | "--workspace"
+                | "--all"
+                | "--all-targets"
+                | "--lib"
+                | "--bins"
+                | "--examples"
+                | "--tests"
+                | "--benches"
+                | "--doc",
+            )
+            | (
+                "npm" | "pnpm",
+                "--workspaces"
+                | "--include-workspace-root"
+                | "--workspace-root"
+                | "--recursive"
+                | "-r",
+            )
+            | ("pnpm", "-w")
+            | ("go", "-race" | "-cover") => {
+                selected.push((flag, inline));
+                continue;
             }
-            _ if matches!(tool, "go" | "golangci-lint") && !word.starts_with('-') => {
-                flags.push(word)
+            ("cargo", _) if word.starts_with("-p") && word.len() > 2 => {
+                selected.push(("--package", Some(&word[2..])));
+                continue;
             }
-            _ => (),
-        }
+            ("cargo", _) if word.starts_with("-F") && word.len() > 2 => {
+                selected.push(("--features", Some(&word[2..])));
+                continue;
+            }
+            ("cargo", _) if word.starts_with('+') && selected.is_empty() => {
+                selected.push(("toolchain", Some(word)));
+                continue;
+            }
+            ("go" | "golangci-lint", _) if !word.starts_with('-') => {
+                selected.push(("package", Some(word)));
+                continue;
+            }
+            _ => continue,
+        };
+        let value = match inline {
+            Some(v) => v,
+            None => words.next()?.to_str()?,
+        };
+        selected.push((option, Some(value)));
     }
+    Some(selected)
+}
+fn fingerprint(tool: &str, args: &[OsString]) -> Option<Key> {
+    let cwd = env::current_dir().ok()?;
+    let (op, _) = policy::classify(tool, args);
     let locks: &[&str] = match tool {
         "cargo" => &["Cargo.lock"],
         "go" | "golangci-lint" => &["go.sum", "go.mod"],
@@ -68,7 +127,8 @@ fn fingerprint(tool: &str, args: &[OsString]) -> Option<Key> {
     Some(Key {
         operation: digest((tool, op)),
         project: digest(cwd),
-        variant: digest((flags, stamps)),
+        // A v1 variant could combine unrelated targets. Never trust it as an exact match.
+        variant: digest(("targets-v2", selectors(tool, args)?, stamps)),
     })
 }
 fn shard(dir: &Path, key: Key) -> PathBuf {
@@ -239,4 +299,42 @@ fn snapshot_is_bounded_and_expires() {
     let rows = history(dir.path(), key);
     assert_eq!(rows.len(), CAP);
     assert_eq!(rows[0].elapsed_us, 4);
+}
+
+#[test]
+fn selectors_distinguish_build_targets() {
+    let key = |tool, cmd: &str| {
+        fingerprint(
+            tool,
+            &cmd.split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .variant
+    };
+    for (tool, a, b) in [
+        ("npm", "run -w a build", "run -w b build"),
+        ("pnpm", "--dir a run build", "--dir b run build"),
+        ("pnpm", "--filter=a run build", "--filter=b run build"),
+        ("pnpm", "-r run build", "run build"),
+        (
+            "cargo",
+            "build --workspace --bin a",
+            "build --workspace --bin b",
+        ),
+        ("cargo", "test --test a", "test --test b"),
+        ("cargo", "build -pa", "build -pb"),
+        ("cargo", "+stable build", "+nightly build"),
+        ("turbo", "run build --filter=a", "run build --filter=b"),
+        ("go", "test -tags=a ./...", "test -tags=b ./..."),
+        ("go", "build ./a", "build ./b"),
+    ] {
+        assert_ne!(key(tool, a), key(tool, b), "{a} / {b}");
+    }
+    assert_eq!(key("pnpm", "-w run build"), key("pnpm", "-w build"));
+    assert_eq!(
+        key("npm", "run build -- -w a"),
+        key("npm", "run build -- -w b")
+    );
 }
