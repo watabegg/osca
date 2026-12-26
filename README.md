@@ -25,7 +25,7 @@ build-cache run --kind watch -- npm run dev
 | macOS | `enforce`（`adaptive=true`） | ロードアベレージとメモリ圧 | なし（`nice` とツール別並列数で制御） |
 
 - Linux: x64 glibc / musl でテスト済み。前提は `/proc`、FIFO、`flock` 対応ローカルFS、`uv`、`sccache`、`timeout -k`。scope失敗時も起動し `doctor --json` の `capabilities` と `degraded` に反映され、`systemd` なしでも枠とキャッシュは動作する。
-- Windows: 実験対応。Windows 11 VM で上限設定、親強制終了後の直接の子の枠保持、掃除、定期タスク、復旧を確認済みで、実効CPU率は未計測。
+- Windows: 実験対応。Windows 11 VM でラッパー強制終了後の子・孫プロセスの枠保持、掃除、定期タスク、復旧を確認済み。単一スレッドに 1 コアの 25% の上限を設定し、2 秒間の平均 CPU 使用率は 1 コアの 25.1% だった。
 - macOS: 実験対応。クロスコンパイルチェックのみ実施。
 
 Windows と macOS では別プロセスが枠を保持し、ラッパー強制終了時は Windows の Job Object または macOS 非対話時の同じプロセスグループを追跡する（失敗時や macOS 対話時は直接の子のみ）。`jobs` の `supervision` と `cpu_control` が実際の状態、`doctor --json` の `capabilities.hard_cap_supported` が設定の可否、`status` が保存先を示す。
