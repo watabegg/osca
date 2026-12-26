@@ -172,6 +172,7 @@ pub fn scan(root: &Path) -> Result<Vec<Active>> {
     Ok(found)
 }
 pub struct Admission {
+    pub level: Option<crate::platform::linux::pressure::Level>,
     // Nested jobs share the parent FIFO, without rewriting its scope or timing.
     pub inherited: Option<File>,
     pub lease: Option<Lease>,
@@ -253,6 +254,7 @@ fn enter_with(
                     ),
                     lease: None,
                     preparing: None,
+                    level: None,
                 })));
             }
         }
@@ -310,6 +312,7 @@ fn enter_with(
                     inherited: None,
                     lease: Some(lease),
                     preparing: Some(preparing),
+                    level: Some(level),
                 })));
             }
         }

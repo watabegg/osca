@@ -6,6 +6,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
 use std::{env, ffi::OsString, path::Path};
 pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result<i32> {
+    if args[0] == "explain" {
+        return crate::app::telemetry::explain(root, &args);
+    }
     let mut it = args[1..].iter();
     let mut hours = 24;
     let mut compact = false;
@@ -18,6 +21,8 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
             apply = true;
         } else if args[0] == "clean" && arg == "--summary" {
             summary = true;
+        } else if args[0] == "stats" && arg == "--prediction" {
+            continue;
         } else if args[0] == "stats" && arg == "--since" {
             hours = it
                 .next()
@@ -29,7 +34,7 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
             bail!("invalid option: {}", arg.to_string_lossy());
         }
     }
-    let data = match args[0].to_str() {
+    let mut data = match args[0].to_str() {
         Some("stats") => events::stats(root, file, hours)?,
         Some("status") => json!({"cache":root.join("cache"),"config":root,"cleanup":true}),
         Some("doctor" | "jobs") => {
@@ -75,6 +80,9 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
         Some("clean") => super::cleanup::report(root, apply, summary)?,
         _ => bail!("unknown command"),
     };
+    if args[0] == "stats" && args.iter().any(|s| s == "--prediction") {
+        data = json!({"hours":data["hours"],"prediction":data["prediction"]});
+    }
     println!(
         "{}",
         if compact {

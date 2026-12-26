@@ -7,6 +7,8 @@ Rust製のビルドキャッシュ共有および同時実行制御ツール。`
 ```bash
 build-cache jobs
 build-cache stats --since 24h
+build-cache explain -- cargo build --release
+build-cache stats --prediction --since 24h
 build-cache doctor --json
 build-cache status
 build-cache run --kind batch -- npm run build
@@ -15,6 +17,14 @@ build-cache run --kind watch -- npm run dev
 
 - `batch` は同時実行枠を消費し、`watch` は枠外で動作する。通常は2枠、混雑時は1枠、深刻なメモリ不足時は新規バッチ受付を保留する。待機満員または時間切れでは終了コード `75` を返す。
 - `BUILD_CACHE_BYPASS=1` でラッパーのキャッシュ上書きを無効化し、`BUILD_CACHE_LIMITS=off` で制限を無効化する。
+
+## 負荷予測
+
+`explain` はコマンドを実行せず、直近7日以内の履歴から平均使用コア数のP75、ピークメモリのP90、実行時間の中央値を表示する。予測は受付順や枠数に影響しない。Linux では最大RSSと、取得できた場合のジョブ全体のcgroupピークを分けて表示する。Windows は Job Object のコミット量、macOS は子プロセスの最大RSSを使う。
+
+`enforce` で受付枠を取得し、キャッシュを有効にして成功したバッチが記録対象。作業ディレクトリ、主要なビルドオプション、直下のロックファイルなどの更新時刻をハッシュ化して照合する。履歴が少ない場合は同じ作業ディレクトリの同種操作、次に他のディレクトリの同種操作も参照する。履歴がなければ `unknown` と表示する。記録が競合した回はスキップする。
+
+`stats --prediction` で予測と実測の比較件数、CPUと時間の平均絶対誤差、メモリの過小評価率、履歴参照時間を確認できる。
 
 ## OS別対応表と限界
 

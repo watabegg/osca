@@ -435,3 +435,25 @@ fn live_quota() {
     println!("25% CPU quota, measured {:.1}% of one CPU", 100. * share);
     assert!((0.08..0.48).contains(&share));
 }
+
+#[test]
+fn shadow_accounting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    for _ in 0..2 {
+        assert!(run(d, "sample").status().unwrap().success());
+    }
+    let out = cli(d)
+        .args(["explain", "--json", "--"])
+        .arg(env::current_exe().unwrap())
+        .args(["--exact", "worker"])
+        .output()
+        .unwrap();
+    let p: Value = serde_json::from_slice(&out.stdout).unwrap();
+    println!("{p}");
+    assert_eq!(p["prediction"]["samples"], 2);
+    assert!(p["prediction"]["cores_p75"].is_number());
+    assert!(p["prediction"]["peak_bytes_p90"].as_u64().unwrap() > 0);
+    let stats = report(d, "stats");
+    assert_eq!(stats["prediction"]["cpu_pairs"], 1);
+}

@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const USAGE: &str = "build-cache [--config PATH] jobs | doctor | stats [--since 24h] [--json]
+pub const USAGE: &str =
+    "build-cache [--config PATH] jobs | doctor | stats [--prediction] [--since 24h] [--json]
+build-cache explain [--json] -- COMMAND [ARGS...]
 build-cache run --kind batch|watch -- COMMAND [ARGS...]";
 pub struct Invocation {
     pub config: Option<PathBuf>,
@@ -90,3 +92,4 @@ pub fn parse() -> Result<Invocation> {
 pub mod desktop;
 pub mod events;
 pub mod execution;
+pub mod telemetry;

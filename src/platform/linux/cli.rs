@@ -101,6 +101,9 @@ fn jobs(c: &Config, doctor: bool) -> Result<Value> {
 }
 pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
     let op = args[0].to_str().unwrap_or("");
+    if op == "explain" {
+        return crate::app::telemetry::explain(&c.state_dir, args);
+    }
     if matches!(op, "clean" | "status") {
         let mut apply = false;
         let mut summary = false;
@@ -129,7 +132,7 @@ pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
             1
         });
     }
-    let data = match op {
+    let mut data = match op {
         "stats" => {
             let hrs = match args.iter().position(|a| a == "--since") {
                 Some(i) => args
@@ -159,6 +162,9 @@ pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
         }
         _ => anyhow::bail!("unknown operation"),
     };
+    if args[0] == "stats" && args.iter().any(|s| s == "--prediction") {
+        data = json!({"hours":data["hours"],"prediction":data["prediction"]});
+    }
     if args.iter().any(|a| a == "--json") {
         println!("{data}")
     } else if op == "jobs" {

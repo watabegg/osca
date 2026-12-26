@@ -6,7 +6,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-fn epoch() -> u64 {
+pub(super) fn epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -47,6 +47,11 @@ pub fn append(dir: &Path, open: Open, mut event: Value) -> Result<()> {
     let mut f = open(&dir.join(format!("{day}.jsonl")))?;
     std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0))?;
     f.write_all(&row)?;
+    if event["code"] == 0 {
+        if let Ok(s) = serde_json::from_value(event["prediction"]["actual"].clone()) {
+            let _ = super::telemetry::publish(dir, s);
+        }
+    }
     Ok(())
 }
 pub fn stats(state: &Path, open: Open, hours: u64) -> Result<Value> {

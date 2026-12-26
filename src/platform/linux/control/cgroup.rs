@@ -81,6 +81,21 @@ pub fn quota_for(pid: u32) -> Option<String> {
 pub fn manager_quota(manager: &str) -> Option<String> {
     read_quota(&absolute(manager)?.join(SLICE))
 }
+/// Never sample a shared slice or a scope inherited from an outer build.
+pub fn private_scope(pid: i32) -> Option<PathBuf> {
+    let p = group(pid as u32)?;
+    let name = p.file_name()?.to_str()?;
+    if !name.starts_with(&format!("sbc-{pid}-"))
+        || !name.ends_with(".scope")
+        || p.parent()?.file_name()? != SLICE
+    {
+        return None;
+    }
+    visible()
+        .iter()
+        .find_map(|(root, mount)| Some(mount.join(p.strip_prefix(root).ok()?)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

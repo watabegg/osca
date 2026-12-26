@@ -98,11 +98,22 @@ fn send(group: i32, sig: i32) {
         kill(-group, sig);
     }
 }
-fn reap(pid: i32) {
+#[derive(Default)]
+pub struct Measurement {
+    pub elapsed_us: u64,
+    pub usage: sbc_core::prediction::Usage,
+}
+fn reap(pid: i32) -> Option<rusage> {
     unsafe {
-        while waitpid(pid, std::ptr::null_mut(), 0) < 0
-            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-        {}
+        let mut usage = zeroed();
+        loop {
+            if wait4(pid, std::ptr::null_mut(), 0, &mut usage) == pid {
+                return Some(usage);
+            }
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
     }
 }
 fn terminate(pid: i32, sig: i32) {
@@ -120,7 +131,8 @@ pub fn run(
     cmd: &mut Command,
     signals: &Signals,
     keep: &[RawFd],
-    prepare: impl FnOnce(i32) -> Result<()>,
+    measurement: &mut Measurement,
+    prepare: impl FnOnce(i32) -> Result<Option<std::path::PathBuf>>,
 ) -> Result<i32> {
     let (mut parent, mut child) = UnixStream::pair()?;
     let pg = unsafe { getpgrp() };
@@ -156,7 +168,7 @@ pub fn run(
     let mut guard = None;
     let result = (|| -> Result<i32> {
         guard = Some(guardian::start(pid, keep)?);
-        prepare(pid)?;
+        let scope = prepare(pid)?;
         if fg == pg {
             foreground(pid)
         }
@@ -164,6 +176,7 @@ pub fn run(
         if cancel(sig) {
             return Ok(128 + sig);
         }
+        let start = Instant::now();
         parent.write_all(&[1])?;
         loop {
             let mut info: siginfo_t = unsafe { zeroed() };
@@ -181,7 +194,17 @@ pub fn run(
             if unsafe { info.si_pid() } != 0 {
                 let status = unsafe { info.si_status() };
                 match info.si_code {
-                    CLD_EXITED => return Ok(status),
+                    CLD_EXITED => {
+                        measurement.elapsed_us = start.elapsed().as_micros() as u64;
+                        measurement.usage.cgroup_peak_bytes = scope.and_then(|p| {
+                            std::fs::read_to_string(p.join("memory.peak"))
+                                .ok()?
+                                .trim()
+                                .parse()
+                                .ok()
+                        });
+                        return Ok(status);
+                    }
                     CLD_KILLED | CLD_DUMPED => return Ok(128 + status),
                     CLD_STOPPED | CLD_CONTINUED => {
                         let event = if info.si_code == CLD_STOPPED {
@@ -230,7 +253,11 @@ pub fn run(
     if unsafe { tcgetpgrp(0) } == pid {
         foreground(pg)
     }
-    reap(pid);
+    if let Some(u) = reap(pid) {
+        let micros = |t: timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+        measurement.usage.cpu_us = Some(micros(u.ru_utime) + micros(u.ru_stime));
+        measurement.usage.peak_bytes = (u.ru_maxrss > 0).then_some(u.ru_maxrss as u64 * 1024);
+    }
     if let Some((g, mut pipe)) = guard {
         let _ = pipe.write_all(&[1]);
         drop(pipe);

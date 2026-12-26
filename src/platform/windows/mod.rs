@@ -2,7 +2,7 @@ mod process;
 mod resources;
 mod schedule;
 mod storage;
-pub use process::{wait, Tree};
+pub use process::{wait, Meter, Tree};
 pub use resources::Resources;
 pub use schedule::Scheduler;
 use std::{io, path::Path};

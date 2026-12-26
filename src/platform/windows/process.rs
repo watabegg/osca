@@ -84,3 +84,55 @@ impl crate::platform::contracts::ProcessTree for Tree {
         }
     }
 }
+
+// This private job includes the supervisor. Subtract its pre-launch CPU
+// baseline. Peak commit, unlike RSS, is a high water mark for the whole job.
+pub struct Meter(Option<i64>);
+impl Meter {
+    fn cpu(tree: &Tree) -> Option<i64> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                tree.0.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.TotalKernelTime + info.TotalUserTime)
+    }
+    pub fn start(tree: Option<&Tree>) -> Self {
+        Self(tree.and_then(Self::cpu))
+    }
+    pub fn finish(self, tree: Option<&Tree>) -> (sbc_core::prediction::Usage, &'static str) {
+        let Some(t) = tree else {
+            return (Default::default(), "unavailable");
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let ok = unsafe {
+            QueryInformationJobObject(
+                t.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let peak_bytes =
+            (ok != 0 && info.PeakJobMemoryUsed > 0).then_some(info.PeakJobMemoryUsed as u64);
+        let cpu_us = self
+            .0
+            .zip(Self::cpu(t))
+            .and_then(|(a, b)| u64::try_from(b - a).ok())
+            .map(|v| v / 10);
+        (
+            sbc_core::prediction::Usage {
+                cpu_us,
+                peak_bytes,
+                cgroup_peak_bytes: None,
+            },
+            "job-commit",
+        )
+    }
+}

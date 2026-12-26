@@ -26,6 +26,7 @@ pub struct Job {
     pub tool: String,
     pub command: String,
     pub batch: bool,
+    level: Option<Level>,
     pub running: bool,
     pub supervision: Option<String>,
     pub cpu_control: Option<String>,
@@ -112,7 +113,7 @@ pub fn mark_control(
     owner: &NamedTempFile,
     backend: &str,
     supervision: &str,
-) -> Result<()> {
+) -> Result<Option<Level>> {
     let _guard = lock(dir)?;
     let mut state = Registry::load(dir)?;
     let job = state
@@ -122,7 +123,9 @@ pub fn mark_control(
         .context("lost active ticket")?;
     job.supervision = Some(supervision.into());
     job.cpu_control = Some(backend.to_owned());
-    state.save(dir)
+    let level = job.level;
+    state.save(dir)?;
+    Ok(level)
 }
 pub enum Admission {
     Start(NamedTempFile),
@@ -194,6 +197,7 @@ pub fn enter(
                 command: command.into(),
                 batch,
                 running: false,
+                level: None,
                 supervision: None,
                 cpu_control: None,
                 key: key.clone(),
@@ -205,6 +209,7 @@ pub fn enter(
             .find(|j| j.key == key)
             .ok_or_else(|| anyhow::anyhow!("lost queue ticket"))?;
         job.running = action == Action::Start;
+        job.level = Some(level);
         if !queued || job.running || ahead == 0 {
             state.save(dir)?;
         }

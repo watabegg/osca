@@ -55,10 +55,10 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
     let (op, batch) = policy::classify(tool, &run.args);
     let batch = run.force.unwrap_or(batch);
     let start = Instant::now();
-    let log = |code: i32, wait: u128, rejected: bool| {
+    let log = |code: i32, wait: u128, rejected: bool, prediction: Value| {
         let _ = record(
             root,
-            json!({"tool":tool,"command":op,"code":code,"wait_ms":wait,"duration_ms":start.elapsed().as_millis(),"cache_bypass":bypass,"limits_off":!managed,"rejected":rejected}),
+            json!({"tool":tool,"command":op,"code":code,"wait_ms":wait,"duration_ms":start.elapsed().as_millis(),"cache_bypass":bypass,"limits_off":!managed,"rejected":rejected,"prediction":prediction}),
         );
     };
     cmd.env_remove(supervision::HANDOFF);
@@ -77,11 +77,12 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
         }
         (lease, None, wait)
     };
+    let mut level = None;
     let mut tree = None;
     let mut quota = None;
     match &lease {
         queue::Admission::Busy => {
-            log(75, wait, true);
+            log(75, wait, true, Value::Null);
             eprintln!("build-cache: admission limit or timeout");
             return Ok(75);
         }
@@ -102,7 +103,7 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
             } else {
                 "direct-child"
             };
-            queue::mark_control(root, f, backend, tracking)?;
+            level = queue::mark_control(root, f, backend, tracking)?;
         }
         queue::Admission::Inherited => (),
     }
@@ -116,12 +117,27 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
         );
     }
     let Some(_cache_lock) = super::cleanup::guard(root)? else {
-        log(75, wait, true);
+        log(75, wait, true, Value::Null);
         return Ok(75);
     };
+    let forecast = if batch && !bypass && outer.is_some() {
+        crate::app::telemetry::Forecast::load(root, &run.tool, &run.args)
+    } else {
+        None
+    };
+    let meter = forecast.map(|f| (f, native::Meter::start(tree.as_ref())));
+    let launched = Instant::now();
     let status = cmd
         .status()
         .with_context(|| format!("launch {}", run.tool))?;
+    let elapsed = launched.elapsed().as_micros() as u64;
+    let prediction = meter
+        .filter(|_| status.success())
+        .map(|(f, m)| {
+            let (usage, source) = m.finish(tree.as_ref());
+            f.finish(elapsed, usage, source, level)
+        })
+        .unwrap_or_default();
     if let (Some(outer), Some(tree)) = (outer, tree) {
         if let Err(e) = supervision::drain(root, &outer, &tree) {
             eprintln!("build-cache: descendant tracking unavailable: {e}");
@@ -129,6 +145,6 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
     }
     drop(lease);
     let code = supervision::exit_code(status);
-    log(code, wait, false);
+    log(code, wait, false, prediction);
     Ok(code)
 }

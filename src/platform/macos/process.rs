@@ -80,3 +80,26 @@ impl crate::platform::contracts::ProcessTree for Tree {
             .collect())
     }
 }
+
+// The dedicated supervisor waits for one command. Darwin reports RSS in bytes.
+pub struct Meter;
+impl Meter {
+    pub fn start(_: Option<&Tree>) -> Self {
+        Self
+    }
+    pub fn finish(self, _: Option<&Tree>) -> (sbc_core::prediction::Usage, &'static str) {
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut r) } != 0 {
+            return (Default::default(), "unavailable");
+        }
+        let us = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+        (
+            sbc_core::prediction::Usage {
+                cpu_us: Some(us(r.ru_utime) + us(r.ru_stime)),
+                cgroup_peak_bytes: None,
+                peak_bytes: (r.ru_maxrss > 0).then_some(r.ru_maxrss as u64),
+            },
+            "children-max-rss",
+        )
+    }
+}
