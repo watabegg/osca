@@ -9,6 +9,7 @@ mod dispatch;
 mod install;
 mod mixed;
 mod overhead;
+mod prediction;
 mod scope;
 mod startup;
 mod stats;

@@ -60,8 +60,23 @@ pub(super) fn launch(c: config::Config, run: Run) -> Result<i32> {
             serde_json::json!({"tool":name,"command":op,"code":code,"wait_ms":wait,"duration_ms":queue::now()-start,"cache_bypass":bypass,"limits_off":!managed,"rejected":rejected,"prediction":prediction}),
         );
     };
+    let early = if managed && batch && !bypass && c.build_limits.prediction.is_some() {
+        crate::app::telemetry::Forecast::load(&c.state_dir, &tool, &args)
+    } else {
+        None
+    };
+    let reservation = if batch {
+        c.build_limits.reserve(
+            early
+                .as_ref()
+                .filter(|_| op != "other")
+                .map(|f| &f.estimate),
+        )
+    } else {
+        None
+    };
     let mut a = if managed {
-        match queue::enter(&c, name, op, batch, &sig)? {
+        match queue::enter(&c, name, op, batch, &sig, reservation)? {
             queue::Decision::Go(a) => *a,
             queue::Decision::Exit(code) => {
                 record(code, None, code == 75, serde_json::Value::Null);
@@ -121,7 +136,7 @@ pub(super) fn launch(c: config::Config, run: Run) -> Result<i32> {
         fds.push(fd.as_raw_fd());
     }
     let forecast = if batch && !bypass && a.lease.is_some() {
-        crate::app::telemetry::Forecast::load(&c.state_dir, &tool, &args)
+        early.or_else(|| crate::app::telemetry::Forecast::load(&c.state_dir, &tool, &args))
     } else {
         None
     };

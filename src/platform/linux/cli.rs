@@ -18,7 +18,7 @@ fn jobs(c: &Config, doctor: bool) -> Result<Value> {
             continue;
         }
         let j = a.job;
-        let mut item = json!({"pid":j.pid,"tool":j.tool,"command":j.command,"wait_seconds":j.started.unwrap_or(now).saturating_sub(j.queued) as f64/1000.});
+        let mut item = json!({"reservation":j.reservation,"passed":j.passed,"pid":j.pid,"tool":j.tool,"command":j.command,"wait_seconds":j.started.unwrap_or(now).saturating_sub(j.queued) as f64/1000.});
         if let Some(start) = j.started {
             item["elapsed_seconds"] = json!(now.saturating_sub(start) as f64 / 1000.);
             item["scope"] = json!(j.scope);
@@ -73,7 +73,7 @@ fn jobs(c: &Config, doctor: bool) -> Result<Value> {
     }
     let mut j = json!({
         "pressure_mode":mode,"last_pressure":pressure,"mode":c.build_limits.mode,
-        "slots":c.build_limits.slots,"running":running,"waiting":waiting,
+        "prediction_budget":c.build_limits.prediction,"slots":c.build_limits.slots,"running":running,"waiting":waiting,
         "other":other,"cpu_max":quota,"cpu_percent":c.build_limits.cpu_percent,
         "sccache":server,"degraded":degraded,
     });
@@ -101,8 +101,11 @@ fn jobs(c: &Config, doctor: bool) -> Result<Value> {
 }
 pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
     let op = args[0].to_str().unwrap_or("");
+    if args[0] == "simulate" {
+        return crate::app::events::simulate(&c.state_dir, &c.build_limits, args);
+    }
     if op == "explain" {
-        return crate::app::telemetry::explain(&c.state_dir, args);
+        return crate::app::telemetry::explain(&c.state_dir, args, &c.build_limits);
     }
     if matches!(op, "clean" | "status") {
         let mut apply = false;
@@ -162,6 +165,10 @@ pub fn report(c: &Config, args: &[OsString]) -> Result<i32> {
         }
         _ => anyhow::bail!("unknown operation"),
     };
+    if args[0] == "stats" && c.build_limits.prediction.is_some() && c.build_limits.mode == "enforce"
+    {
+        data["prediction"]["mode"] = json!("predictive");
+    }
     if args[0] == "stats" && args.iter().any(|s| s == "--prediction") {
         data = json!({"hours":data["hours"],"prediction":data["prediction"]});
     }

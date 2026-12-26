@@ -1,4 +1,4 @@
-//! Bounded, backwards-looking estimates. No input to the admission decision.
+//! Bounded, backwards-looking estimates for telemetry and optional reservations.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,15 +27,18 @@ impl Sample {
     }
 }
 
-#[derive(Serialize, Default)]
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Estimate {
     pub samples: usize,
-    pub basis: &'static str,
-    pub confidence: &'static str,
+    pub basis: String,
+    pub confidence: String,
     pub cores_p75: Option<f64>,
     pub peak_bytes_p90: Option<u64>,
     pub cgroup_peak_bytes_p90: Option<u64>,
     pub cgroup_samples: usize,
+    pub max_bytes: Option<u64>,
+    pub max_cores: Option<f64>,
     pub elapsed_us_p50: Option<u64>,
 }
 
@@ -76,9 +79,10 @@ pub fn estimate(key: Key, history: &[Sample]) -> Estimate {
         .iter()
         .filter_map(|s| s.usage.cgroup_peak_bytes)
         .collect();
+    let incomplete = cpu.len() != group.len() || mem.len() != group.len();
     let confidence = if group.is_empty() {
         "unknown"
-    } else if spread || basis != "exact" || cpu.len().min(mem.len()) < 3 {
+    } else if incomplete || spread || basis != "exact" || cpu.len().min(mem.len()) < 3 {
         "low"
     } else if group.len() >= 12 && cpu.len() == group.len() && mem.len() == group.len() {
         "high"
@@ -87,8 +91,10 @@ pub fn estimate(key: Key, history: &[Sample]) -> Estimate {
     };
     Estimate {
         samples: group.len(),
-        basis,
-        confidence,
+        basis: basis.into(),
+        confidence: confidence.into(),
+        max_bytes: mem.iter().chain(&peaks).max().copied(),
+        max_cores: cpu.iter().copied().reduce(f64::max),
         cores_p75: percentile(cpu, 75),
         peak_bytes_p90: percentile(mem, 90),
         cgroup_samples: peaks.len(),

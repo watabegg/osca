@@ -67,7 +67,17 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
         (queue::Admission::Start(owner), Some(outer), wait)
     } else {
         let lease = if managed {
-            queue::enter(root, cfg, tool, op, batch)?
+            let early = if batch && op != "other" && !bypass && limits.prediction.is_some() {
+                crate::app::telemetry::Forecast::load(root, &run.tool, &run.args)
+            } else {
+                None
+            };
+            let reservation = if batch {
+                limits.reserve(early.as_ref().map(|f| &f.estimate))
+            } else {
+                None
+            };
+            queue::enter(root, cfg, tool, op, batch, reservation)?
         } else {
             queue::Admission::Inherited
         };

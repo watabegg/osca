@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prediction: Option<super::budget::Budget>,
     pub mode: String,
     pub slots: usize,
     pub wait_seconds: u64,
@@ -15,6 +17,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            prediction: None,
             mode: "off".into(),
             slots: 2,
             wait_seconds: 300,
@@ -40,6 +43,13 @@ impl Limits {
         .flatten()
     }
     pub fn validate(&self) -> Result<()> {
+        if let Some(b) = self.prediction {
+            ensure!(
+                (self.slots..=64).contains(&b.max_jobs)
+                    && (64..=16_777_216).contains(&b.memory_mib),
+                "invalid prediction budget"
+            );
+        }
         ensure!(
             matches!(self.mode.as_str(), "off" | "observe" | "enforce")
                 && (1..=64).contains(&self.slots)

@@ -5,6 +5,7 @@ use super::{file, Settings};
 use crate::platform::contracts::ResourceController;
 use crate::platform::native;
 use anyhow::{ensure, Context, Result};
+use sbc_core::scheduler::budget::{Head, Load, Reservation};
 use sbc_core::scheduler::{
     admission::{Action, Demand, MAX_WAITING},
     pressure::Level,
@@ -22,6 +23,11 @@ pub const TOKEN: &str = "SBC_BUILD_TICKET";
 
 #[derive(Serialize, Deserialize)]
 pub struct Job {
+    reservation: Option<Reservation>,
+    #[serde(default)]
+    queued_ms: u64,
+    #[serde(default)]
+    passed: bool,
     pub pid: u32,
     pub tool: String,
     pub command: String,
@@ -138,7 +144,15 @@ pub fn enter(
     tool: &str,
     command: &str,
     batch: bool,
+    reservation: Option<Reservation>,
 ) -> Result<Admission> {
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    };
+    let queued_ms = now();
     let deadline = Instant::now() + Duration::from_secs(cfg.build_limits.wait_seconds);
     let owner = tempfile::Builder::new().prefix("lease-").tempfile_in(dir)?;
     owner.as_file().lock()?;
@@ -178,7 +192,9 @@ pub fn enter(
             other: active.filter(|j| !j.batch).count(),
             preparing: 0,
         };
-        let level = if cfg.adaptive && (ahead == 0 || !batch) {
+        let level = if cfg.adaptive
+            && (ahead == 0 || !batch || (ahead == 1 && reservation.is_some_and(|r| r.trusted)))
+        {
             native::Resources::pressure(&mut state.cpu).unwrap_or_else(|e| {
                 eprintln!("build-cache: pressure unavailable: {e}");
                 Level::Normal
@@ -186,12 +202,30 @@ pub fn enter(
         } else {
             Level::Normal
         };
-        let action = demand.action(level, cfg.build_limits.slots);
+        let mut load = Load::default();
+        for j in state.jobs.iter().filter(|j| j.running && j.batch) {
+            load.add(j.reservation.or_else(|| cfg.build_limits.reserve(None)))
+        }
+        let head = state.jobs.iter_mut().find(|j| !j.running);
+        let candidate = head.as_ref().map(|j| Head {
+            reservation: j.reservation,
+            age_ms: now().saturating_sub(j.queued_ms),
+            passed: j.passed,
+        });
+        let action = demand.decide(&cfg.build_limits, level, load, reservation, candidate);
+        if batch && ahead == 1 && action == Action::Start {
+            if let Some(j) = head {
+                j.passed = true
+            }
+        }
         if action == Action::Reject || (!queued && action == Action::Wait && ahead >= MAX_WAITING) {
             return Ok(Admission::Busy);
         }
         if !queued {
             state.jobs.push(Job {
+                reservation,
+                queued_ms,
+                passed: false,
                 pid: std::process::id(),
                 tool: tool.into(),
                 command: command.into(),
@@ -219,8 +253,14 @@ pub fn enter(
         let pids: Vec<_> = state
             .jobs
             .iter()
-            .take_while(|j| j.key != key)
-            .filter(|j| j.batch)
+            .filter(|j| j.key != key && j.batch && j.running)
+            .chain(
+                state
+                    .jobs
+                    .iter()
+                    .take_while(|j| j.key != key)
+                    .filter(|j| !j.running),
+            )
             .map(|j| j.pid)
             .collect();
         drop(guard);

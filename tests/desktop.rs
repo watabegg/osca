@@ -457,3 +457,51 @@ fn shadow_accounting() {
     let stats = report(d, "stats");
     assert_eq!(stats["prediction"]["cpu_pairs"], 1);
 }
+
+// The copied test executable acts as a Cargo command for the queue test.
+#[test]
+fn build() {
+    worker()
+}
+#[test]
+fn prediction_expands_a_single_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    fs::copy(
+        env::current_exe().unwrap(),
+        d.join(format!("cargo{}", env::consts::EXE_SUFFIX)),
+    )
+    .unwrap();
+    fs::create_dir_all(root(d)).unwrap();
+    fs::write(root(d).join("config.json"),json!({"adaptive":false,"build_limits":{"mode":"enforce","slots":1,"wait_seconds":10,"prediction":{"max_jobs":2,"memory_mib":8192}}}).to_string()).unwrap();
+    let task = |name: &str| {
+        let mut c = cli(d);
+        c.env("PATH", d)
+            .env("SBC_TEST_MARK", name)
+            .args(["run", "--kind", "batch", "--", "cargo", "build", "--exact"])
+            .stdout(Stdio::null());
+        c
+    };
+    assert!(task("seed").status().unwrap().success());
+    let path = fs::read_dir(root(d).join("events"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|s| s == "json"))
+        .unwrap()
+        .path();
+    let mut sample = serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap()[0].take();
+    sample["elapsed_us"] = json!(1000000);
+    sample["usage"] = json!({"cpu_us":1000000,"peak_bytes":1048576});
+    fs::write(path, serde_json::to_vec(&vec![sample; 5]).unwrap()).unwrap();
+    let mut first = task("first").spawn().unwrap();
+    wait(|| d.join("first").exists());
+    assert_eq!(
+        report(d, "jobs")["running"][0]["reservation"]["trusted"],
+        true
+    );
+    let mut next = task("second").spawn().unwrap();
+    wait(|| d.join("second").exists());
+    fs::write(d.join("release"), "").unwrap();
+    assert!(first.wait().unwrap().success() && next.wait().unwrap().success());
+    assert!(report(d, "simulate")["trusted"].as_u64().unwrap() > 0);
+}

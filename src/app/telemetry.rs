@@ -48,6 +48,9 @@ fn fingerprint(tool: &str, args: &[OsString]) -> Option<Key> {
                     flags.extend(words.next());
                 }
             }
+            _ if matches!(tool, "go" | "golangci-lint") && !word.starts_with('-') => {
+                flags.push(word)
+            }
             _ => (),
         }
     }
@@ -99,7 +102,7 @@ pub(super) fn publish(dir: &Path, s: Sample) -> Result<()> {
 }
 pub struct Forecast {
     key: Key,
-    estimate: Estimate,
+    pub estimate: Estimate,
     lookup_us: u128,
 }
 impl Forecast {
@@ -129,7 +132,11 @@ impl Forecast {
         json!({"estimate":self.estimate,"lookup_us":self.lookup_us,"actual":sample,"cores":sample.cores(),"source":source,"admission_level":level})
     }
 }
-pub fn explain(root: &Path, args: &[OsString]) -> Result<i32> {
+pub fn explain(
+    root: &Path,
+    args: &[OsString],
+    limits: &sbc_core::scheduler::limits::Limits,
+) -> Result<i32> {
     let compact = args.get(1).is_some_and(|s| s == "--json");
     let i = 1 + usize::from(compact);
     ensure!(
@@ -148,14 +155,32 @@ pub fn explain(root: &Path, args: &[OsString]) -> Result<i32> {
     } else {
         "max RSS"
     };
-    let data = json!({"memory_metric":metric,"mode":"shadow","command":op,"classified_batch":batch,"prediction":f.estimate,"lookup_us":f.lookup_us,
-        "admission":"unchanged","reason":"estimates do not affect the queue"});
+    let execution = super::execution::Execution::from_env(limits);
+    let active = execution.as_ref().is_some_and(|e| e.managed) && limits.prediction.is_some();
+    let reservation = if active && batch {
+        limits.reserve(
+            execution
+                .filter(|e| !e.bypass && op != "other")
+                .map(|_| &f.estimate),
+        )
+    } else {
+        None
+    };
+    let mode = if active { "predictive" } else { "shadow" };
+    let reason = match reservation {
+        Some(r) if r.trusted => "exact history, recent maxima plus 25% headroom",
+        Some(_) => "baseline reservation, insufficient matching history or high variance",
+        None if !batch => "not automatically classified as batch",
+        None => "estimates do not affect the queue",
+    };
+    let data = json!({"memory_metric":metric,"mode":mode,"command":op,"classified_batch":batch,"prediction":f.estimate,"lookup_us":f.lookup_us,
+        "reservation":reservation,"budget":limits.prediction,"reason":reason});
     if compact {
         println!("{data}")
     } else {
         let p = f.estimate;
         println!(
-            "Shadow prediction ({}, {} samples, {} confidence)",
+            "{mode} ({}, {} samples, {} confidence)",
             p.basis, p.samples, p.confidence
         );
         println!(
@@ -182,7 +207,10 @@ pub fn explain(root: &Path, args: &[OsString]) -> Result<i32> {
             p.elapsed_us_p50
                 .map_or("unknown".into(), |v| format!("{:.3} s", v as f64 / 1e6))
         );
-        println!("Admission unchanged. Estimates do not affect the queue.");
+        if let Some(r) = reservation {
+            println!("Reservation   {}% CPU, {} MiB", r.cpu_percent, r.memory_mib);
+        }
+        println!("{reason}");
     }
     Ok(0)
 }

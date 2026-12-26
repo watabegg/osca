@@ -6,8 +6,11 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
 use std::{env, ffi::OsString, path::Path};
 pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result<i32> {
+    if args[0] == "simulate" {
+        return crate::app::events::simulate(root, &cfg.build_limits, &args);
+    }
     if args[0] == "explain" {
-        return crate::app::telemetry::explain(root, &args);
+        return crate::app::telemetry::explain(root, &args, &cfg.build_limits);
     }
     let mut it = args[1..].iter();
     let mut hours = 24;
@@ -41,7 +44,7 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
             let mut snapshot = queue::snapshot(root)?;
             let jobs = snapshot.jobs;
             let mut j = json!({
-                "slots": cfg.build_limits.slots,
+                "prediction_budget":cfg.build_limits.prediction,"slots": cfg.build_limits.slots,
                 "mode": cfg.build_limits.mode,
                 "running": jobs.iter().filter(|j|j.running).collect::<Vec<_>>(),
                 "waiting": jobs.iter().filter(|j|!j.running).collect::<Vec<_>>()
@@ -80,6 +83,12 @@ pub(super) fn report(root: &Path, cfg: &Settings, args: Vec<OsString>) -> Result
         Some("clean") => super::cleanup::report(root, apply, summary)?,
         _ => bail!("unknown command"),
     };
+    if args[0] == "stats"
+        && cfg.build_limits.prediction.is_some()
+        && cfg.build_limits.mode == "enforce"
+    {
+        data["prediction"]["mode"] = json!("predictive");
+    }
     if args[0] == "stats" && args.iter().any(|s| s == "--prediction") {
         data = json!({"hours":data["hours"],"prediction":data["prediction"]});
     }

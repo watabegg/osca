@@ -8,6 +8,7 @@ use std::{
 
 pub const USAGE: &str =
     "build-cache [--config PATH] jobs | doctor | stats [--prediction] [--since 24h] [--json]
+build-cache simulate [--since 24h] [--json]
 build-cache explain [--json] -- COMMAND [ARGS...]
 build-cache run --kind batch|watch -- COMMAND [ARGS...]";
 pub struct Invocation {

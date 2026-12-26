@@ -20,7 +20,7 @@ fn pressure_controls_live_fifo() {
     let (tx, rx) = mpsc::channel();
     let acquire = |name: &str| {
         let sig = Signals::new().unwrap();
-        let result = enter_with(&c, name, "build", true, &sig, |_, root| {
+        let result = enter_with(&c, name, "build", true, &sig, None, |_, root| {
             let i = phase.load(SeqCst);
             let level = pressure::sample_with("admission".into(), root, || input[i])?;
             tx.send((name.to_owned(), level.slots(2))).unwrap();

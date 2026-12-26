@@ -9,6 +9,7 @@ build-cache jobs
 build-cache stats --since 24h
 build-cache explain -- cargo build --release
 build-cache stats --prediction --since 24h
+build-cache simulate --since 24h
 build-cache doctor --json
 build-cache status
 build-cache run --kind batch -- npm run build
@@ -20,11 +21,21 @@ build-cache run --kind watch -- npm run dev
 
 ## 負荷予測
 
-`explain` はコマンドを実行せず、直近7日以内の履歴から平均使用コア数のP75、ピークメモリのP90、実行時間の中央値を表示する。予測は受付順や枠数に影響しない。Linux では最大RSSと、取得できた場合のジョブ全体のcgroupピークを分けて表示する。Windows は Job Object のコミット量、macOS は子プロセスの最大RSSを使う。
+`explain` はコマンドを実行せず、直近7日以内の履歴から平均使用コア数のP75、ピークメモリのP90、実行時間の中央値を表示する。既定では予測を記録するだけで、受付順や枠数は変わらない。Linux では最大RSSと、取得できた場合のジョブ全体のcgroupピークを分けて表示する。Windows は Job Object のコミット量、macOS は子プロセスの最大RSSを使う。
 
 `enforce` で受付枠を取得し、キャッシュを有効にして成功したバッチが記録対象。作業ディレクトリ、主要なビルドオプション、直下のロックファイルなどの更新時刻をハッシュ化して照合する。履歴が少ない場合は同じ作業ディレクトリの同種操作、次に他のディレクトリの同種操作も参照する。履歴がなければ `unknown` と表示する。記録が競合した回はスキップする。
 
 `stats --prediction` で予測と実測の比較件数、CPUと時間の平均絶対誤差、メモリの過小評価率、履歴参照時間を確認できる。
+
+### 予測を受付に使う
+
+`config.json` の `build_limits` で `mode` を `enforce` にし、`"prediction": {"memory_mib": 8192, "max_jobs": 4}` を追加する。固定枠へ戻すには `prediction` を削除する。
+
+- 同じ条件の成功履歴が5件以上あり、信頼度が中以上のバッチには CPU・メモリの実測最大値に25%を足して予約する。メモリは最低64MiB。未分類や履歴不足のジョブが混ざる場合は通常の枠数を超えない。
+- 通常時の合計予算は `cpu_percent` と `memory_mib`。メモリ予約は受付の目安で、実行中の消費量を強制的に制限しない。予算を超える単体ジョブも単独で実行できる。混雑時とメモリ不足時は負荷連動の制限を優先する。
+- 先頭が予算に収まらず待ち時間が5秒未満の場合だけ、直後のジョブが1回まで追い越せる。`jobs --json` の `reservation` と `passed` で確認できる。
+
+`simulate` は計測済みの成功バッチを使い、固定枠と予測制御の待ち時間を比較する。到着時刻は推定値で、実行時間は固定し、混雑や待機期限は考慮しない。設定がない場合の比較対象は8GiB、通常枠の2倍（最大64件）。
 
 ## OS別対応表と限界
 

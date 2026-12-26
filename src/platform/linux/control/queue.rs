@@ -5,6 +5,7 @@ use crate::platform::linux::{
     runner::{cancel, Signals},
 };
 use anyhow::{ensure, Result};
+use sbc_core::scheduler::budget::{Head, Load, Reservation};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::CString,
@@ -34,6 +35,9 @@ pub fn root(c: &Config) -> PathBuf {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Job {
+    pub reservation: Option<Reservation>,
+    #[serde(default)]
+    pub passed: bool,
     pub pid: u32,
     pub tool: String,
     pub command: String,
@@ -192,6 +196,7 @@ pub fn enter(
     command: &str,
     batch: bool,
     sig: &Signals,
+    reservation: Option<Reservation>,
 ) -> Result<Decision> {
     enter_with(
         c,
@@ -199,6 +204,7 @@ pub fn enter(
         command,
         batch,
         sig,
+        reservation,
         crate::platform::linux::pressure::sample,
     )
 }
@@ -209,6 +215,7 @@ fn enter_with(
     command: &str,
     batch: bool,
     sig: &Signals,
+    reservation: Option<Reservation>,
     mut sample: impl FnMut(&Config, &Path) -> Result<crate::platform::linux::pressure::Level>,
 ) -> Result<Decision> {
     let root = root(c);
@@ -217,6 +224,8 @@ fn enter_with(
     let queued = now();
     let deadline = queued + c.build_limits.wait_seconds * 1000;
     let mut job = Job {
+        reservation,
+        passed: false,
         pid: std::process::id(),
         tool: tool.into(),
         command: command.into(),
@@ -282,7 +291,11 @@ fn enter_with(
             .filter(|a| a.key.starts_with("p-"))
             .collect::<Vec<_>>();
         use crate::platform::linux::pressure::Level;
-        let level = if !batch || before.is_empty() {
+        let backfill = c.build_limits.prediction.is_some()
+            && before.len() == 1
+            && !before[0].job.passed
+            && reservation.is_some_and(|r| r.trusted);
+        let level = if !batch || before.is_empty() || backfill {
             sample(c, &root).unwrap_or_else(|e| {
                 eprintln!("build-cache: pressure unavailable: {e}");
                 Level::Normal
@@ -298,10 +311,27 @@ fn enter_with(
             preparing: prep.len(),
             other: jobs.iter().filter(|a| a.key.starts_with("u-")).count(),
         };
-        match demand.action(level, c.build_limits.slots) {
+        let mut load = Load::default();
+        for j in &running {
+            load.add(j.job.reservation.or_else(|| c.build_limits.reserve(None)))
+        }
+        let head = before.first().map(|j| Head {
+            reservation: j.job.reservation,
+            age_ms: now().saturating_sub(j.job.queued),
+            passed: j.job.passed,
+        });
+        match demand.decide(&c.build_limits, level, load, reservation, head) {
             Action::Reject => return Ok(busy("startup limit")),
             Action::Wait => (),
             Action::Start => {
+                if batch && !before.is_empty() {
+                    let first = before[0];
+                    let mut updated = first.job.clone();
+                    updated.passed = true;
+                    let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
+                    serde_json::to_writer(tmp.as_file_mut(), &updated)?;
+                    tmp.persist(root.join(&first.key).with_extension("json"))?;
+                }
                 job.started = Some(now());
                 let lease = Lease::new(&root, if batch { "b" } else { "u" }, job.clone())?;
                 let preparing = Lease::new(&root, "p", job)?;
@@ -329,7 +359,11 @@ fn enter_with(
         }
         let watch: Vec<RawFd> = if let Some(prev) = before.last() {
             until = until.min(prev.job.deadline);
-            vec![prev.reader.as_raw_fd()]
+            let mut watchers = vec![prev.reader.as_raw_fd()];
+            if backfill && level == Level::Normal {
+                watchers.extend(running.iter().chain(&prep).map(|j| j.reader.as_raw_fd()))
+            }
+            watchers
         } else {
             running
                 .iter()
