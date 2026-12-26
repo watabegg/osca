@@ -67,7 +67,7 @@ fn link(path: &Path, to: &Path) -> Result<()> {
 pub fn check_live() -> Result<()> {
     let live = config::home().join(".local/share/build-cache");
     ensure!(
-        !live.try_exists()? || live.join("build-cache").is_file(),
+        !live.try_exists()? || live.join("osca").is_file() || live.join("build-cache").is_file(),
         "unrecognized installation at {}",
         live.display()
     );
@@ -135,11 +135,9 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
         !live.exists() || live.is_symlink(),
         "unmanaged install path"
     );
-    if let Ok(old) = fs::read_link(&cli) {
-        ensure!(old == live.join("build-cache"), "unmanaged command");
-    } else {
-        ensure!(!cli.exists(), "unmanaged command")
-    }
+    let legacy = fs::read_link(&cli)
+        .ok()
+        .filter(|target| *target == live.join("build-cache"));
     let osca = home.join(".local/bin/osca");
     let create_osca = match fs::read_link(&osca) {
         Ok(old) => {
@@ -166,7 +164,7 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
     bootstrap::stage_tools(c, &stage)?;
     let previous = fs::read_link(&live).ok();
     let mut files = Vec::new();
-    let mut manifest = json!({"previous":previous,"command":fs::read_link(&cli).ok(),"files":{}});
+    let mut manifest = json!({"previous":previous,"command":legacy,"files":{}});
     for (i, (p, written)) in edits.into_iter().enumerate() {
         let target = backup.join(i.to_string());
         if p.try_exists()? {
@@ -196,7 +194,8 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
         files,
         stage,
         previous,
-        command: fs::read_link(cli).ok(),
+        command: legacy,
+        osca_only: true,
         create_osca,
     };
     transaction.validate(&home)?;
@@ -220,6 +219,8 @@ struct Pending {
     command: Option<PathBuf>,
     #[serde(default)]
     create_osca: bool,
+    #[serde(default)]
+    osca_only: bool,
 }
 
 fn current(path: &Path) -> Result<Option<String>> {
@@ -301,15 +302,18 @@ impl Pending {
             }
             fs::create_dir_all(cli.parent().unwrap())?;
             link(&live, &self.stage)?;
+            if self.create_osca {
+                symlink(live.join("osca"), home.join(".local/bin/osca"))?;
+            }
+            if let Some(target) = &self.command {
+                ensure!(fs::read_link(&cli)? == *target, "legacy command changed");
+                fs::remove_file(&cli)?;
+            }
             #[cfg(test)]
             if std::env::var_os("SBC_UNIT_KILL_AFTER_LINK").is_some() {
                 unsafe {
                     libc::raise(libc::SIGKILL);
                 }
-            }
-            link(&cli, &live.join("build-cache"))?;
-            if self.create_osca {
-                symlink(live.join("osca"), home.join(".local/bin/osca"))?;
             }
             Ok(())
         })();
@@ -332,8 +336,16 @@ impl Pending {
                 failed.push(e.to_string());
             }
         }
+        let legacy = if !self.osca_only {
+            // Recovery record from an installer that published the former CLI.
+            restore_link(&cli, &live.join("build-cache"), self.command.as_deref())
+        } else if self.command.is_some() && !cli.is_symlink() {
+            symlink(live.join("build-cache"), &cli).map_err(Into::into)
+        } else {
+            Ok(())
+        };
         for res in [
-            restore_link(&cli, &live.join("build-cache"), self.command.as_deref()),
+            legacy,
             restore_link(&live, &self.stage, self.previous.as_deref()),
         ] {
             if let Err(e) = res {

@@ -144,8 +144,11 @@ fn wrapper_install() {
     settings["adaptive"] = false.into();
     fs::write(config, settings.to_string()).unwrap();
     let bin = root(d).join("bin");
-    for cli in ["osca", "build-cache"] {
-        let help = Command::new(bin.join(format!("{cli}{}", env::consts::EXE_SUFFIX)))
+    assert!(!bin
+        .join(format!("build-cache{}", env::consts::EXE_SUFFIX))
+        .exists());
+    {
+        let help = Command::new(bin.join(format!("osca{}", env::consts::EXE_SUFFIX)))
             .arg("--help")
             .output()
             .unwrap();

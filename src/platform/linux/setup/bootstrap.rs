@@ -24,7 +24,6 @@ pub fn candidate(path: &Path) -> Result<Config> {
 pub fn stage_tools(c: &Config, stage: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
     fs::copy(&exe, stage.join("osca"))?;
-    std::os::unix::fs::symlink("osca", stage.join("build-cache"))?;
     fs::create_dir(stage.join("bin"))?;
     if c.real_sccache.is_file() {
         fs::copy(&c.real_sccache, stage.join("bin/sccache"))?;

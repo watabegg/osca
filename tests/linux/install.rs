@@ -8,7 +8,7 @@ fn apply() {
     f.save();
     f.tool("go", "echo native");
     assert!(f.cmd("cli").arg("install").status().unwrap().success());
-    assert!(!f.path(".local/bin/build-cache").exists());
+    assert!(!f.path(".local/bin/osca").exists());
     for _ in 0..2 {
         assert!(f
             .cmd("cli")
@@ -24,11 +24,9 @@ fn apply() {
             .count(),
         1
     );
-    assert!(f.path(".local/bin/build-cache").is_file());
-    assert_eq!(
-        f.path(".local/bin/osca").canonicalize().unwrap(),
-        f.path(".local/bin/build-cache").canonicalize().unwrap()
-    );
+    assert!(f.path(".local/bin/osca").is_file());
+    assert!(!f.path(".local/bin/build-cache").is_symlink());
+    assert!(!f.path(".local/share/build-cache/build-cache").exists());
     assert!(f.path(".local/share/build-cache/wrappers/go").is_file());
 }
 #[test]
@@ -86,36 +84,21 @@ fn failed_cli_switch_restores_settings_and_generation() {
 }
 
 #[test]
-fn last_link_failure_reverts_live_link() {
-    let mut f = Fixture::new();
-    f.cfg["bin_dir"] = serde_json::json!(f.path(".local/share/build-cache/wrappers"));
-    f.save();
-    let live = f.path(".local/share/build-cache");
-    fs::create_dir_all(f.path(".local/share/old")).unwrap();
-    fs::create_dir_all(f.path(".local/bin")).unwrap();
-    fs::write(f.path(".local/share/old/build-cache"), "previous").unwrap();
-    std::os::unix::fs::symlink("old", &live).unwrap();
-    fs::write(f.path(".bashrc"), "original").unwrap();
-    let out = std::process::Command::new("/bin/sh")
-        .env_clear()
-        .env("HOME", f.root.path())
-        .env("PATH", "/usr/bin:/bin")
-        .args([
-            "-c",
-            r#": > "$HOME/.local/bin/.sbc-link-$$"; exec "$1" install --apply"#,
-            "sh",
-            BIN,
-        ])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("restored previous settings"),
-        "{out:?}"
-    );
-    assert_eq!(fs::read_link(live).unwrap(), std::path::Path::new("old"));
-    assert_eq!(fs::read_to_string(f.path(".bashrc")).unwrap(), "original");
-    assert!(!f.path(".cargo/config.toml").exists());
+fn upgrade_retires_only_managed_command_and_updates_cleanup() {
+    let f = configured();
+    apply_install(&f);
+    let cli = f.path(".local/bin/build-cache");
+    let service = f.path(".config/systemd/user/build-cache-clean.service");
+    let body = fs::read_to_string(&service).unwrap();
+    assert!(body.contains("/build-cache/osca clean"));
+    fs::write(&service, body.replace("/osca clean", "/build-cache clean")).unwrap();
+    std::os::unix::fs::symlink(f.path(".local/share/build-cache/build-cache"), &cli).unwrap();
+    apply_install(&f);
+    assert!(!cli.is_symlink());
+    assert_eq!(fs::read_to_string(service).unwrap(), body);
+    fs::write(&cli, "unrelated").unwrap();
+    apply_install(&f);
+    assert_eq!(fs::read_to_string(cli).unwrap(), "unrelated");
 }
 
 fn configured() -> Fixture {

@@ -68,7 +68,7 @@ impl Periodic for Scheduler {
 }
 #[test]
 fn safe_plist() {
-    let (_, body) = plist("sbc-clean-test", Path::new("/Users/a & b/bin/build-cache")).unwrap();
+    let (_, body) = plist("sbc-clean-test", Path::new("/Users/a & b/bin/osca")).unwrap();
     assert!(body.contains("a &amp; b"));
     assert!(body.contains("<integer>10800</integer>"));
 }

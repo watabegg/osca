@@ -18,7 +18,7 @@ fn validate(label: &str) -> Result<()> {
     Ok(())
 }
 pub fn manage(root: &Path, args: &[OsString]) -> Result<i32> {
-    let exe = root.join("bin").join(tools::binary("build-cache"));
+    let exe = root.join("bin").join(tools::binary("osca"));
     if args.len() == 1 {
         println!(
             "{}: every 3 hours, {} scheduled-clean (use --apply or --remove)",

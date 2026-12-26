@@ -20,8 +20,9 @@ fn killed_publish_is_recoverable() {
                 },
             ],
             previous: Some("old".into()),
-            command: None,
+            command: Some(home.join(".local/share/build-cache/build-cache")),
             create_osca: true,
+            osca_only: true,
             stage: home.join(".local/share/new"),
         };
         txn.publish(&home, &path).unwrap();
@@ -33,6 +34,9 @@ fn killed_publish_is_recoverable() {
     fs::create_dir_all(base.join(".local/share/old")).unwrap();
     fs::create_dir_all(base.join(".local/share/new")).unwrap();
     symlink("old", &live).unwrap();
+    let legacy = base.join(".local/bin/build-cache");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    symlink(live.join("build-cache"), &legacy).unwrap();
     fs::write(base.join(".bashrc"), "old").unwrap();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -44,6 +48,8 @@ fn killed_publish_is_recoverable() {
         .env("SBC_UNIT_KILL_AFTER_LINK", "1")
         .status()
         .unwrap();
+    assert!(!legacy.is_symlink());
+    assert!(base.join(".local/bin/osca").is_symlink());
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     assert_eq!(fs::read_link(&live).unwrap(), base.join(".local/share/new"));
     let path = base.join(".config/build-cache/pending-install.json");
@@ -55,6 +61,8 @@ fn killed_publish_is_recoverable() {
     assert_eq!(fs::read_link(&live).unwrap(), Path::new("old"));
     fs::remove_file(base.join(".profile")).unwrap();
     txn.rollback(base).unwrap();
+    assert_eq!(fs::read_link(legacy).unwrap(), live.join("build-cache"));
+    assert!(!base.join(".local/bin/osca").is_symlink());
 }
 
 #[test]
@@ -98,6 +106,7 @@ fn io_failure_at_each_write_restores_earlier_files() {
             previous: Some("previous".into()),
             command: None,
             create_osca: true,
+            osca_only: true,
         }
         .publish(base, &base.join("pending.json"));
         assert!(result.is_err());

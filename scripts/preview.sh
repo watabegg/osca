@@ -11,7 +11,12 @@ case ${1:-} in
   prepare)
     (cd "$root" && cargo build --locked)
     mkdir -p "$bin"
-    for tool in osca build-cache cargo go golangci-lint npm npx pnpm turbo uv uvx pip pip3; do
+    if [[ -L "$bin/build-cache" ]]; then
+      case $(readlink "$bin/build-cache") in
+        ../debug/osca|../debug/build-cache) rm "$bin/build-cache" ;;
+      esac
+    fi
+    for tool in osca cargo go golangci-lint npm npx pnpm turbo uv uvx pip pip3; do
       ln -sfnT ../debug/osca "$bin/$tool"
     done
     exit 0 ;;

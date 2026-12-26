@@ -40,7 +40,7 @@ pub fn parse() -> Result<Invocation> {
     let file = file.strip_suffix(".exe").unwrap_or(&file);
     let mut args: Vec<_> = argv.collect();
     let mut config = None;
-    let action = if !matches!(file, "osca" | "build-cache") {
+    let action = if file != "osca" {
         Action::Run(Run {
             tool: file.into(),
             args,

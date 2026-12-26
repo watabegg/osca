@@ -2,7 +2,7 @@
 
 Rust製のビルドキャッシュ共有および同時実行制御ツール。`cargo`、`go`、`npm` などのラッパーを `PATH` 経由で差し込み、キャッシュ共有と並列実行枠を制御する。
 
-旧コマンド `build-cache` も引き続き使える。設定、履歴、共有キャッシュの保存先は従来どおり。
+AIエージェントも、通常のシェルと同じく `PATH` 上のラッパーを通るビルドが制御対象になる。ツール本体の直接起動は対象外。未対応のビルドは `osca run --kind batch -- COMMAND` で実行する。
 
 ## 日常操作
 
@@ -85,5 +85,5 @@ Windows と macOS の導入は実行時に `PATH` で見つかったツールの
 - 掃除の目安は全OS共通で7日・40GiB。`osca clean --summary --json` で対象を確認し、実際の削除は `osca clean --summary --json --apply` を実行する。
 - Windows と macOS はラッパー実行中の削除を見送り、`cache` 配下の `go/build`、`rust/build`、`node/turbo`、`node/npm/_cacache`、`python/pip/http-v2`、`python/pip/wheels` の通常ファイルのみを対象とする。Goモジュール、`uv`、`sccache`、リンクは除外する。
 - Linux の保存先は `~/.cache/build-cache`。`systemd --user` が使える場合は `systemctl --user daemon-reload` と `systemctl --user enable --now build-cache-clean.timer` で定期掃除を有効化する。
-- Windows と macOS の定期掃除は導入とは別で、任意で3時間ごとに実行する（Windows タスクスケジューラはログオン時のみ、macOS は `launchd`）。`osca schedule` で確認し、`osca schedule --apply` で登録する。解除は `osca schedule --remove` を実行する。
+- Windows・macOS で旧名の定期掃除を登録済みの場合は更新前に旧版で `schedule --remove` を実行し、更新後に再登録する。Windows と macOS の定期掃除は導入とは別で、任意で3時間ごとに実行する（Windows タスクスケジューラはログオン時のみ、macOS は `launchd`）。`osca schedule` で確認し、`osca schedule --apply` で登録する。解除は `osca schedule --remove` を実行する。
 - 全OS共通で導入が中断した場合は、同じユーザーでビルドしたバイナリから `install --recover` を実行する。Windows と macOS は中断した世代を退避し、ユーザーが編集した設定を保持する。

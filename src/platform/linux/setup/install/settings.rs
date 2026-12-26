@@ -242,7 +242,11 @@ pub(super) fn plan(c: &Config) -> Result<Vec<(PathBuf, String)>> {
             let existing = text(&path)?;
             // The first preview generated this exact body without the marker.
             ensure!(
-                existing == generated || existing == body,
+                existing == generated
+                    || existing == body
+                    || existing
+                        == generated.replace("/build-cache/osca ", "/build-cache/build-cache ")
+                    || existing == body.replace("/build-cache/osca ", "/build-cache/build-cache "),
                 "unmanaged or edited {}",
                 path.display()
             );
@@ -250,7 +254,7 @@ pub(super) fn plan(c: &Config) -> Result<Vec<(PathBuf, String)>> {
         edits.push((path, generated));
         Ok(())
     };
-    unit("build-cache-clean.service","[Unit]\nDescription=Prune shared build caches\n[Service]\nType=oneshot\nExecStart=%h/.local/share/build-cache/build-cache clean --apply --summary --json --wait-for-go 1800\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=40min\n")?;
+    unit("build-cache-clean.service","[Unit]\nDescription=Prune shared build caches\n[Service]\nType=oneshot\nExecStart=%h/.local/share/build-cache/osca clean --apply --summary --json --wait-for-go 1800\nNice=15\nIOSchedulingClass=idle\nTimeoutStartSec=40min\n")?;
     unit("build-cache-clean.timer","[Unit]\nDescription=Shared build cache cleanup\n[Timer]\nOnCalendar=*-*-* 00/3:00:00\nRandomizedDelaySec=5m\nPersistent=true\n[Install]\nWantedBy=timers.target\n")?;
     edits.push((
         registry,

@@ -10,7 +10,7 @@ function isolated() {
 }
 isolated "$PWD/target/debug/osca" install --apply
 cli=$base/.local/bin/osca
-isolated "$base/.local/bin/build-cache" jobs --json
+[[ ! -L "$base/.local/bin/build-cache" && ! -e "$base/.local/bin/build-cache" ]]
 isolated "$cli" jobs --json
 isolated "$cli" clean --json --apply
 isolated "$base/.local/share/build-cache/wrappers/go" version | grep -qx stub
