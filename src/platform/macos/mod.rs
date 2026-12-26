@@ -12,5 +12,5 @@ pub fn home() -> Option<std::path::PathBuf> {
         .map(|p| Path::new(&p).join("Library/Application Support/shared-build-cache"))
 }
 pub fn alias(_binary: &Path, dest: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink("build-cache", dest)
+    std::os::unix::fs::symlink("osca", dest)
 }

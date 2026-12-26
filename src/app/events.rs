@@ -63,7 +63,7 @@ pub fn append(dir: &Path, open: Open, mut event: Value) -> Result<()> {
 pub fn stats(state: &Path, open: Open, hours: u64) -> Result<Value> {
     let now = epoch();
     let start = now.saturating_sub(hours * 3600);
-    let mut stats = sbc_core::stats::Stats::default();
+    let mut stats = osca::stats::Stats::default();
     for day in start / 86400..=now / 86400 {
         let p = state.join(format!("events/{day}.jsonl"));
         if !p.try_exists()? {
@@ -79,10 +79,10 @@ pub fn stats(state: &Path, open: Open, hours: u64) -> Result<Value> {
 
 pub fn simulate(
     state: &Path,
-    limits: &sbc_core::scheduler::limits::Limits,
+    limits: &osca::scheduler::limits::Limits,
     args: &[std::ffi::OsString],
 ) -> Result<i32> {
-    use sbc_core::{
+    use osca::{
         prediction::Estimate,
         scheduler::{
             budget::Budget,

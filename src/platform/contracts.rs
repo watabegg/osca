@@ -1,7 +1,7 @@
 //! Interfaces for hosts sharing the desktop launcher. Linux keeps its own
 //! FIFO, signal and cgroup lifecycle.
 use anyhow::Result;
-use sbc_core::scheduler::pressure::Level;
+use osca::scheduler::pressure::Level;
 use std::{
     ffi::{OsStr, OsString},
     io,

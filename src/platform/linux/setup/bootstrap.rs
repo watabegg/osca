@@ -15,7 +15,7 @@ pub fn candidate(path: &Path) -> Result<Config> {
         "bootstrap requires default path"
     );
     let source = include_str!("../../../../config.example.json")
-        .replace("/home/watabegg/", &format!("{}/", home.display()));
+        .replace("/home/example/", &format!("{}/", home.display()));
     let mut c: Config = serde_json::from_str(&source)?;
     c.real_uv = resolve::find(&c, "uv", 1)?;
     c.validate(path)?;
@@ -23,7 +23,8 @@ pub fn candidate(path: &Path) -> Result<Config> {
 }
 pub fn stage_tools(c: &Config, stage: &Path) -> Result<()> {
     let exe = std::env::current_exe()?;
-    fs::copy(&exe, stage.join("build-cache"))?;
+    fs::copy(&exe, stage.join("osca"))?;
+    std::os::unix::fs::symlink("osca", stage.join("build-cache"))?;
     fs::create_dir(stage.join("bin"))?;
     if c.real_sccache.is_file() {
         fs::copy(&c.real_sccache, stage.join("bin/sccache"))?;
@@ -35,7 +36,7 @@ pub fn stage_tools(c: &Config, stage: &Path) -> Result<()> {
     fs::create_dir(&wrappers)?;
     for name in c.tools.keys() {
         if resolve::find(c, name, 1).is_ok() {
-            std::os::unix::fs::symlink("../build-cache", wrappers.join(name))?
+            std::os::unix::fs::symlink("../osca", wrappers.join(name))?
         }
     }
     Ok(())

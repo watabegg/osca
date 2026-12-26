@@ -8,8 +8,9 @@ for n in sccache uv go; do printf '#!/bin/sh\necho stub\n' > "$base/tools/$n"; c
 function isolated() {
  env -i HOME="$base" PATH="$base/tools" "$@"
 }
-isolated "$PWD/target/debug/build-cache" install --apply
-cli=$base/.local/bin/build-cache
+isolated "$PWD/target/debug/osca" install --apply
+cli=$base/.local/bin/osca
+isolated "$base/.local/bin/build-cache" jobs --json
 isolated "$cli" jobs --json
 isolated "$cli" clean --json --apply
 isolated "$base/.local/share/build-cache/wrappers/go" version | grep -qx stub
@@ -19,9 +20,9 @@ live=$base/.local/share/build-cache
 second=$(readlink "$live")
 [[ "$first" != "$second" ]]
 check_generation() {
-  [[ $(readlink -f "$cli") == "$1/build-cache" ]]
-  [[ $(readlink -f "$live/wrappers/go") == "$1/build-cache" ]]
-  isolated "$cli" doctor --json | grep -Fq "\"executable\":\"$1/build-cache\""
+  [[ $(readlink -f "$cli") == "$1/osca" ]]
+  [[ $(readlink -f "$live/wrappers/go") == "$1/osca" ]]
+  isolated "$cli" doctor --json | grep -Fq "\"executable\":\"$1/osca\""
   isolated "$live/wrappers/go" version | grep -qx stub
 }
 check_generation "$second"

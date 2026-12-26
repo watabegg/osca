@@ -3,7 +3,7 @@
 use super::file;
 use crate::platform::native::Directory;
 use anyhow::{ensure, Result};
-use sbc_core::retention::{Pass, Retention};
+use osca::retention::{Pass, Retention};
 use serde_json::{json, Value};
 use std::{
     ffi::OsStr,

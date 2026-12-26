@@ -16,7 +16,7 @@ pub fn run(input: Invocation) -> Result<i32> {
     let path = input.config.unwrap_or_else(config::default_path);
     let run = match input.action {
         Action::Help => {
-            println!("{}\nbuild-cache status | clean [--summary] [--apply] [--json]\nbuild-cache install [--apply | --recover]",crate::app::USAGE);
+            println!("{}\nosca status | clean [--summary] [--apply] [--json]\nosca install [--apply | --recover]",crate::app::USAGE);
             return Ok(0);
         }
         Action::Install { apply, recover } => {

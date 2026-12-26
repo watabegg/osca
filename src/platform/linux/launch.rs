@@ -4,7 +4,7 @@ use crate::app::{
     Run,
 };
 use anyhow::Result;
-use sbc_core::policy;
+use osca::policy;
 use std::os::{fd::AsRawFd, unix::process::CommandExt};
 
 pub(super) fn launch(c: config::Config, run: Run) -> Result<i32> {
@@ -109,7 +109,7 @@ pub(super) fn launch(c: config::Config, run: Run) -> Result<i32> {
         if error.kind() != std::io::ErrorKind::WouldBlock {
             return Err(error.into());
         }
-        eprintln!("build-cache: {family} cache busy");
+        eprintln!("osca: {family} cache busy");
         record(75, None, true, serde_json::Value::Null);
         return Ok(75);
     }
@@ -145,7 +145,7 @@ pub(super) fn launch(c: config::Config, run: Run) -> Result<i32> {
         if let Some(lease) = a.lease.as_mut() {
             let state = scope::attach(pid, c.build_limits.cpu_percent);
             if state != "ok" {
-                eprintln!("build-cache: {state}, CPU quota unverified");
+                eprintln!("osca: {state}, CPU quota unverified");
             }
             lease.job.scope = state.into();
             lease.save()?;
@@ -156,7 +156,7 @@ pub(super) fn launch(c: config::Config, run: Run) -> Result<i32> {
             .and_then(|_| super::cgroup::private_scope(pid)))
     });
     if let Err(e) = mark() {
-        eprintln!("build-cache: {e}")
+        eprintln!("osca: {e}")
     }
     let wait = a
         .lease

@@ -1,5 +1,5 @@
 //! Per-invocation overrides are shared by explicit commands and tool wrappers.
-use sbc_core::scheduler::limits::Limits;
+use osca::scheduler::limits::Limits;
 use std::{env, process::Command};
 
 pub struct Execution {

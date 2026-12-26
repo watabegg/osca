@@ -1,7 +1,7 @@
 //! One bounded snapshot per shard, replaced under the existing nonblocking
 //! event lock. Predictions only read a single snapshot and never take a lock.
 use anyhow::{ensure, Result};
-use sbc_core::{
+use osca::{
     policy,
     prediction::{estimate, Estimate, Key, Sample, Usage},
     scheduler::pressure::Level,
@@ -195,7 +195,7 @@ impl Forecast {
 pub fn explain(
     root: &Path,
     args: &[OsString],
-    limits: &sbc_core::scheduler::limits::Limits,
+    limits: &osca::scheduler::limits::Limits,
 ) -> Result<i32> {
     let compact = args.get(1).is_some_and(|s| s == "--json");
     let i = 1 + usize::from(compact);

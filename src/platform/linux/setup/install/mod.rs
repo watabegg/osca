@@ -105,7 +105,7 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
     }
     ensure!(
         !pending.try_exists()?,
-        "interrupted installation: run build-cache install --recover"
+        "interrupted installation: run osca install --recover"
     );
     if apply {
         check_live()?;
@@ -140,6 +140,19 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
     } else {
         ensure!(!cli.exists(), "unmanaged command")
     }
+    let osca = home.join(".local/bin/osca");
+    let create_osca = match fs::read_link(&osca) {
+        Ok(old) => {
+            ensure!(
+                old == live.join("osca"),
+                "unmanaged command: {}",
+                osca.display()
+            );
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e).with_context(|| format!("unmanaged command: {}", osca.display())),
+    };
     c.prepare_go_tmp()?;
     let id = format!(
         "rust-{}-{}",
@@ -184,6 +197,7 @@ pub fn install(path: &Path, apply: bool, recover: bool) -> Result<i32> {
         stage,
         previous,
         command: fs::read_link(cli).ok(),
+        create_osca,
     };
     transaction.validate(&home)?;
     transaction.publish(&home, &pending)?;
@@ -204,6 +218,8 @@ struct Pending {
     stage: PathBuf,
     previous: Option<PathBuf>,
     command: Option<PathBuf>,
+    #[serde(default)]
+    create_osca: bool,
 }
 
 fn current(path: &Path) -> Result<Option<String>> {
@@ -291,7 +307,11 @@ impl Pending {
                     libc::raise(libc::SIGKILL);
                 }
             }
-            link(&cli, &live.join("build-cache"))
+            link(&cli, &live.join("build-cache"))?;
+            if self.create_osca {
+                symlink(live.join("osca"), home.join(".local/bin/osca"))?;
+            }
+            Ok(())
         })();
         if let Err(error) = result {
             self.rollback(home).with_context(|| {
@@ -307,6 +327,11 @@ impl Pending {
         let live = home.join(".local/share/build-cache");
         let cli = home.join(".local/bin/build-cache");
         let mut failed = vec![];
+        if self.create_osca {
+            if let Err(e) = restore_link(&home.join(".local/bin/osca"), &live.join("osca"), None) {
+                failed.push(e.to_string());
+            }
+        }
         for res in [
             restore_link(&cli, &live.join("build-cache"), self.command.as_deref()),
             restore_link(&live, &self.stage, self.previous.as_deref()),

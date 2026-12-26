@@ -5,8 +5,8 @@ use super::{file, Settings};
 use crate::platform::contracts::ResourceController;
 use crate::platform::native;
 use anyhow::{ensure, Context, Result};
-use sbc_core::scheduler::budget::{Head, Load, Reservation};
-use sbc_core::scheduler::{
+use osca::scheduler::budget::{Head, Load, Reservation};
+use osca::scheduler::{
     admission::{Action, Demand, MAX_WAITING},
     pressure::Level,
 };
@@ -196,7 +196,7 @@ pub fn enter(
             && (ahead == 0 || !batch || (ahead == 1 && reservation.is_some_and(|r| r.trusted)))
         {
             native::Resources::pressure(&mut state.cpu).unwrap_or_else(|e| {
-                eprintln!("build-cache: pressure unavailable: {e}");
+                eprintln!("osca: pressure unavailable: {e}");
                 Level::Normal
             })
         } else {
@@ -265,7 +265,7 @@ pub fn enter(
             .collect();
         drop(guard);
         if !queued {
-            eprintln!("build-cache: waiting for slot ({tool} {command})");
+            eprintln!("osca: waiting for slot ({tool} {command})");
             queued = true;
         }
         let mut timeout = deadline.saturating_duration_since(Instant::now());

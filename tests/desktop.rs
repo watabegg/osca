@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
-const BIN: &str = env!("CARGO_BIN_EXE_build-cache");
+const BIN: &str = env!("CARGO_BIN_EXE_osca");
 
 fn wait(mut ready: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(12);
@@ -144,6 +144,13 @@ fn wrapper_install() {
     settings["adaptive"] = false.into();
     fs::write(config, settings.to_string()).unwrap();
     let bin = root(d).join("bin");
+    for cli in ["osca", "build-cache"] {
+        let help = Command::new(bin.join(format!("{cli}{}", env::consts::EXE_SUFFIX)))
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(help.status.success() && help.stdout.starts_with(b"osca "));
+    }
     let mut wrapper = Command::new(bin.join(name));
     let out = wrapper
         .current_dir(d)

@@ -101,7 +101,7 @@ fn send(group: i32, sig: i32) {
 #[derive(Default)]
 pub struct Measurement {
     pub elapsed_us: u64,
-    pub usage: sbc_core::prediction::Usage,
+    pub usage: osca::prediction::Usage,
 }
 fn reap(pid: i32) -> Option<rusage> {
     unsafe {
@@ -158,7 +158,7 @@ pub fn run(
             signal(SIGPIPE, SIG_DFL);
         }
         let e = cmd.exec();
-        eprintln!("build-cache: {e}");
+        eprintln!("osca: {e}");
         unsafe { _exit(127) }
     }
     drop(child);

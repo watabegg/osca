@@ -1,26 +1,26 @@
 {
   "build_limits": {"mode": "off", "slots": 2, "wait_seconds": 300, "cargo_jobs": 4, "test_threads": 4, "go_procs": 2, "cpu_percent": 800},
-  "root": "/home/watabegg/.cache/build-cache",
-  "state_dir": "/home/watabegg/.local/state/build-cache",
-  "bin_dir": "/home/watabegg/.local/share/build-cache/wrappers",
+  "root": "/home/example/.cache/build-cache",
+  "state_dir": "/home/example/.local/state/build-cache",
+  "bin_dir": "/home/example/.local/share/build-cache/wrappers",
   "retention_days": 7,
   "max_bytes": 42949672960,
   "min_age_hours": 24,
   "low_space_threshold_bytes": 42949672960,
   "environment": {
-    "GOCACHE": "/home/watabegg/.cache/build-cache/go/build",
-    "GOTMPDIR": "/home/watabegg/.cache/build-cache/go/tmp",
-    "GOMODCACHE": "/home/watabegg/go/pkg/mod",
-    "GOLANGCI_LINT_CACHE": "/home/watabegg/.cache/build-cache/go/lint",
-    "CARGO_BUILD_BUILD_DIR": "/home/watabegg/.cache/build-cache/rust/build/{workspace-path-hash}",
-    "RUSTC_WRAPPER": "/home/watabegg/.local/share/build-cache/bin/sccache",
+    "GOCACHE": "/home/example/.cache/build-cache/go/build",
+    "GOTMPDIR": "/home/example/.cache/build-cache/go/tmp",
+    "GOMODCACHE": "/home/example/go/pkg/mod",
+    "GOLANGCI_LINT_CACHE": "/home/example/.cache/build-cache/go/lint",
+    "CARGO_BUILD_BUILD_DIR": "/home/example/.cache/build-cache/rust/build/{workspace-path-hash}",
+    "RUSTC_WRAPPER": "/home/example/.local/share/build-cache/bin/sccache",
     "CARGO_INCREMENTAL": "0",
-    "SCCACHE_DIR": "/home/watabegg/.cache/build-cache/rust/sccache",
+    "SCCACHE_DIR": "/home/example/.cache/build-cache/rust/sccache",
     "SCCACHE_CACHE_SIZE": "8G",
-    "TURBO_CACHE_DIR": "/home/watabegg/.cache/build-cache/node/turbo",
-    "npm_config_cache": "/home/watabegg/.cache/build-cache/node/npm",
-    "PIP_CACHE_DIR": "/home/watabegg/.cache/build-cache/python/pip",
-    "UV_CACHE_DIR": "/home/watabegg/.cache/build-cache/python/uv"
+    "TURBO_CACHE_DIR": "/home/example/.cache/build-cache/node/turbo",
+    "npm_config_cache": "/home/example/.cache/build-cache/node/npm",
+    "PIP_CACHE_DIR": "/home/example/.cache/build-cache/python/pip",
+    "UV_CACHE_DIR": "/home/example/.cache/build-cache/python/uv"
   },
   "tools": {
     "go": "go",
@@ -99,6 +99,6 @@
       "kind": "uv"
     }
   ],
-  "real_sccache": "/home/watabegg/.local/share/build-cache/bin/sccache",
-  "real_uv": "/home/watabegg/.local/share/mise/installs/uv/0.13.4/uv-x86_64-unknown-linux-gnu/uv"
+  "real_sccache": "/home/example/.local/share/build-cache/bin/sccache",
+  "real_uv": "/home/example/.local/share/mise/installs/uv/0.13.4/uv-x86_64-unknown-linux-gnu/uv"
 }

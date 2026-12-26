@@ -1,7 +1,7 @@
 //! The launcher joins the shared job before spawning. Children inherit the
 //! membership without a race between process creation and assignment.
 use anyhow::{ensure, Result};
-use sbc_core::scheduler::pressure::Level;
+use osca::scheduler::pressure::Level;
 use std::{
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},

@@ -7,10 +7,10 @@ use std::{
 };
 
 pub const USAGE: &str =
-    "build-cache [--config PATH] jobs | doctor | stats [--prediction] [--since 24h] [--json]
-build-cache simulate [--since 24h] [--json]
-build-cache explain [--json] -- COMMAND [ARGS...]
-build-cache run --kind batch|watch -- COMMAND [ARGS...]";
+    "osca [--config PATH] jobs | doctor | stats [--prediction] [--since 24h] [--json]
+osca simulate [--since 24h] [--json]
+osca explain [--json] -- COMMAND [ARGS...]
+osca run --kind batch|watch -- COMMAND [ARGS...]";
 pub struct Invocation {
     pub config: Option<PathBuf>,
     pub action: Action,
@@ -40,7 +40,7 @@ pub fn parse() -> Result<Invocation> {
     let file = file.strip_suffix(".exe").unwrap_or(&file);
     let mut args: Vec<_> = argv.collect();
     let mut config = None;
-    let action = if file != "build-cache" {
+    let action = if !matches!(file, "osca" | "build-cache") {
         Action::Run(Run {
             tool: file.into(),
             args,

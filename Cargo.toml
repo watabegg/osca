@@ -1,5 +1,7 @@
 [package]
-name = "sbc_core"
+name = "osca"
+description = "Local build scheduling and cache sharing for developers and AI agents"
+repository = "https://github.com/watabegg/osca"
 version = "0.1.0"
 edition = "2021"
 publish = false
@@ -8,7 +10,7 @@ publish = false
 path = "src/core/mod.rs"
 
 [[bin]]
-name = "build-cache"
+name = "osca"
 path = "src/main.rs"
 
 [dependencies]

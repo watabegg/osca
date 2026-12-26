@@ -1,7 +1,7 @@
 //! Darwin has no equivalent of a shared cgroup CPU quota here. Reduce build
 //! priority and rely on worker limits and pressure-based admission.
 use anyhow::Result;
-use sbc_core::scheduler::pressure::Level;
+use osca::scheduler::pressure::Level;
 use std::{io, path::Path};
 
 use crate::platform::contracts::ResourceController;

@@ -237,7 +237,7 @@ pub fn report(c: &Config, op: &str, apply: bool, summary: bool, wait: u64) -> Re
             }
         }
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64();
-        use sbc_core::retention::{Pass, Retention};
+        use osca::retention::{Pass, Retention};
         let policy = Retention {
             min_age_hours: c.min_age_hours,
             retention_days: c.retention_days,

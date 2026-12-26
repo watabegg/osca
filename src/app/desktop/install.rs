@@ -28,9 +28,11 @@ pub(super) fn install(root: &Path, cfg: &Settings, apply: bool) -> Result<i32> {
     let stage = tempfile::Builder::new()
         .prefix("install-")
         .tempdir_in(root)?;
-    let cli = stage.path().join(binary("build-cache"));
+    let cli = stage.path().join(binary("osca"));
     fs::copy(env::current_exe()?, &cli)?;
 
+    // Preserve the path used by previously registered cleanup tasks.
+    native::alias(&cli, &stage.path().join(binary("build-cache")))?;
     for name in available {
         let dest = stage.path().join(binary(name));
         native::alias(&cli, &dest)?;

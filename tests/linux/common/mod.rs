@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     process::Command,
 };
-pub const BIN: &str = env!("CARGO_BIN_EXE_build-cache");
+pub const BIN: &str = env!("CARGO_BIN_EXE_osca");
 pub struct Fixture {
     pub root: tempfile::TempDir,
     pub cfg: Value,

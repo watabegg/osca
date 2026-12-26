@@ -105,7 +105,7 @@ impl Meter {
     pub fn start(tree: Option<&Tree>) -> Self {
         Self(tree.and_then(Self::cpu))
     }
-    pub fn finish(self, tree: Option<&Tree>) -> (sbc_core::prediction::Usage, &'static str) {
+    pub fn finish(self, tree: Option<&Tree>) -> (osca::prediction::Usage, &'static str) {
         let Some(t) = tree else {
             return (Default::default(), "unavailable");
         };
@@ -127,7 +127,7 @@ impl Meter {
             .and_then(|(a, b)| u64::try_from(b - a).ok())
             .map(|v| v / 10);
         (
-            sbc_core::prediction::Usage {
+            osca::prediction::Usage {
                 cpu_us,
                 peak_bytes,
                 cgroup_peak_bytes: None,

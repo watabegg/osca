@@ -1,7 +1,7 @@
 //! Only the front of the queue samples while blocked by pressure.
 use crate::platform::linux::{config::Config, queue::now};
 use anyhow::{ensure, Result};
-pub use sbc_core::scheduler::pressure::{decide, Level, Sample, State};
+pub use osca::scheduler::pressure::{decide, Level, Sample, State};
 use std::{fs, path::Path};
 pub fn read() -> Option<Sample> {
     let psi = |name: &str, kind: &str| -> Option<f64> {

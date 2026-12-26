@@ -11,7 +11,7 @@ mod transaction;
 use super::{Action, Invocation};
 use crate::platform::native;
 use anyhow::{ensure, Context, Result};
-use sbc_core::scheduler::limits::Limits;
+use osca::scheduler::limits::Limits;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -46,7 +46,7 @@ fn file(p: &Path) -> Result<File> {
 }
 pub fn run(input: Invocation) -> Result<i32> {
     if matches!(input.action, Action::Help) {
-        println!("{}\nbuild-cache status | clean [--summary] [--apply] [--json]\nbuild-cache install [--apply | --recover] | schedule [--apply | --remove]", super::USAGE);
+        println!("{}\nosca status | clean [--summary] [--apply] [--json]\nosca install [--apply | --recover] | schedule [--apply | --remove]", super::USAGE);
         return Ok(0);
     }
     let default = native::home()

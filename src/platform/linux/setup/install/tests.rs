@@ -21,6 +21,7 @@ fn killed_publish_is_recoverable() {
             ],
             previous: Some("old".into()),
             command: None,
+            create_osca: true,
             stage: home.join(".local/share/new"),
         };
         txn.publish(&home, &path).unwrap();
@@ -96,6 +97,7 @@ fn io_failure_at_each_write_restores_earlier_files() {
             stage: base.join("stage"),
             previous: Some("previous".into()),
             command: None,
+            create_osca: true,
         }
         .publish(base, &base.join("pending.json"));
         assert!(result.is_err());

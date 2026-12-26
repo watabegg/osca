@@ -5,7 +5,7 @@ use crate::platform::linux::{
     runner::{cancel, Signals},
 };
 use anyhow::{ensure, Result};
-use sbc_core::scheduler::budget::{Head, Load, Reservation};
+use osca::scheduler::budget::{Head, Load, Reservation};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::CString,
@@ -187,7 +187,7 @@ pub enum Decision {
     Exit(i32),
 }
 fn busy(reason: &str) -> Decision {
-    eprintln!("build-cache: {reason}");
+    eprintln!("osca: {reason}");
     Decision::Exit(75)
 }
 pub fn enter(
@@ -297,13 +297,13 @@ fn enter_with(
             && reservation.is_some_and(|r| r.trusted);
         let level = if !batch || before.is_empty() || backfill {
             sample(c, &root).unwrap_or_else(|e| {
-                eprintln!("build-cache: pressure unavailable: {e}");
+                eprintln!("osca: pressure unavailable: {e}");
                 Level::Normal
             })
         } else {
             Level::Normal
         };
-        use sbc_core::scheduler::admission::{Action, Demand};
+        use osca::scheduler::admission::{Action, Demand};
         let demand = Demand {
             batch,
             ahead: before.len(),
@@ -347,11 +347,11 @@ fn enter_with(
             }
         }
         if ticket.is_none() {
-            if waiting.len() >= sbc_core::scheduler::admission::MAX_WAITING {
+            if waiting.len() >= osca::scheduler::admission::MAX_WAITING {
                 return Ok(busy("queue full"));
             }
             ticket = Some(Lease::new(&root, "q", job.clone())?);
-            eprintln!("build-cache: waiting for slot ({tool} {command})");
+            eprintln!("osca: waiting for slot ({tool} {command})");
         }
         let mut until = deadline;
         if before.is_empty() && level != Level::Normal {

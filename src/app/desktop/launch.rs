@@ -11,7 +11,7 @@ use crate::{
     platform::native,
 };
 use anyhow::{ensure, Context, Result};
-use sbc_core::policy;
+use osca::policy;
 use serde_json::{json, Value};
 use std::env;
 use std::{fs, path::Path, process::Command, time::Instant};
@@ -93,14 +93,14 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
     match &lease {
         queue::Admission::Busy => {
             log(75, wait, true, Value::Null);
-            eprintln!("build-cache: admission limit or timeout");
+            eprintln!("osca: admission limit or timeout");
             return Ok(75);
         }
         queue::Admission::Start(f) => {
             cmd.env(queue::TOKEN, f.path().file_name().unwrap());
             match native::Resources::limit(root, limits.cpu_percent) {
                 Ok(handle) => quota = Some(handle),
-                Err(e) => eprintln!("build-cache: {} unavailable: {e}", native::Resources::CPU),
+                Err(e) => eprintln!("osca: {} unavailable: {e}", native::Resources::CPU),
             }
             let backend = if quota.is_some() {
                 native::Resources::CPU
@@ -150,7 +150,7 @@ pub(super) fn launch(root: &Path, cfg: &Settings, run: Run) -> Result<i32> {
         .unwrap_or_default();
     if let (Some(outer), Some(tree)) = (outer, tree) {
         if let Err(e) = supervision::drain(root, &outer, &tree) {
-            eprintln!("build-cache: descendant tracking unavailable: {e}");
+            eprintln!("osca: descendant tracking unavailable: {e}");
         }
     }
     drop(lease);

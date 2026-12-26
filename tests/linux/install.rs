@@ -25,6 +25,10 @@ fn apply() {
         1
     );
     assert!(f.path(".local/bin/build-cache").is_file());
+    assert_eq!(
+        f.path(".local/bin/osca").canonicalize().unwrap(),
+        f.path(".local/bin/build-cache").canonicalize().unwrap()
+    );
     assert!(f.path(".local/share/build-cache/wrappers/go").is_file());
 }
 #[test]
@@ -282,4 +286,21 @@ fn configured_quota_update_respects_manual_change() {
     let out = f.cmd("cli").args(["install", "--apply"]).output().unwrap();
     assert!(!out.status.success());
     assert_eq!(fs::read_to_string(file).unwrap(), edited);
+}
+
+#[test]
+fn existing_unmanaged_osca_is_preserved() {
+    let mut f = Fixture::new();
+    f.cfg["bin_dir"] = serde_json::json!(f.path(".local/share/build-cache/wrappers"));
+    f.save();
+    fs::create_dir_all(f.path(".local/bin")).unwrap();
+    fs::write(f.path(".local/bin/osca"), "unrelated command").unwrap();
+    let out = f.cmd("cli").args(["install", "--apply"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unmanaged command"));
+    assert_eq!(
+        fs::read_to_string(f.path(".local/bin/osca")).unwrap(),
+        "unrelated command"
+    );
+    assert!(!f.path(".local/share/build-cache").exists());
 }

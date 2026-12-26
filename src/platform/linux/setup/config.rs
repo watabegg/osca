@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use sbc_core::{retention::Entry, scheduler::limits::Limits};
+pub use osca::{retention::Entry, scheduler::limits::Limits};
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
